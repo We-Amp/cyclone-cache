@@ -74,6 +74,11 @@ TEST_CASE("WorkQueue basic operations", "[queue][optimization]") {
 
 TEST_CASE("WorkQueue priority ordering", "[queue][optimization]") {
   OptimizationConfig config = default_config();
+  // Static order only. With aging on, enqueue times are truncated to a 1 ms
+  // grain, and an item enqueued just before a grain boundary ranks above a
+  // later one of the same priority whatever the hit counts. Aged order has
+  // its own test cases below.
+  config.priority_aging_interval = std::chrono::milliseconds{0};
   WorkQueue queue(config);
 
   SECTION("higher priority dequeued first") {
