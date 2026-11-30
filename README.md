@@ -41,7 +41,7 @@ three runs. Every number below is reproducible with the commands in
 | **10 bytes** | per directory entry; 132-byte document header; 1 TiB addressable per stripe |
 | **N processes** | may open the same cache file; each owns `stripe % N` for writes, all read everything |
 | **64** | content variants ("alternates") per key — compressed, transcoded, quantized… |
-| **900+** | Catch2 test cases, about 150 K assertions, plus libFuzzer harnesses; CI on Linux, macOS, Windows |
+| **900+** | Catch2 test cases, about 3 M assertions on Linux, plus libFuzzer harnesses; CI on Linux, macOS, Windows |
 
 ## Architecture
 
