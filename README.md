@@ -7,7 +7,7 @@
 
 **A lock-free, memory-mapped, multi-process disk cache for C++23 — and a
 C ABI for everything else.** Cyclone is the persistent storage engine behind
-mod_pagespeed 2.1, built on the on-disk design of Apache Traffic Server: a
+mod_pagespeed, built on the on-disk design of Apache Traffic Server: a
 circular write log per stripe, a 10-byte directory entry, phase-bit eviction,
 and a scan-resistant CLFUS RAM tier. Reads take no lock. Many processes can
 share one cache file. Large values are served as zero-copy views into the
@@ -41,7 +41,7 @@ three runs. Every number below is reproducible with the commands in
 | **10 bytes** | per directory entry; 132-byte document header; 1 TiB addressable per stripe |
 | **N processes** | may open the same cache file; each owns `stripe % N` for writes, all read everything |
 | **64** | content variants ("alternates") per key — compressed, transcoded, quantized… |
-| **657** | Catch2 test cases, about 150 K assertions, plus libFuzzer harnesses; CI on Linux, macOS, Windows |
+| **900+** | Catch2 test cases, about 3 M assertions on Linux, plus libFuzzer harnesses; CI on Linux, macOS, Windows |
 
 ## Architecture
 

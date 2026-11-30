@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Cyclone Cache — a C++23 disk-cache library (CMake) consumed by mod_pagespeed
-2.1 and the PageSpeed optimizer via a downstream Bazel `git_repository`.
+and the PageSpeed optimizer via a downstream Bazel `git_repository`.
 
 **`CLAUDE.md` is the canonical context file. Read it first; this file does not
 duplicate its detail.** Must-not-miss facts:
