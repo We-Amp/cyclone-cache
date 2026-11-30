@@ -82,8 +82,9 @@ is joined at teardown).
 
 The fuzzers run on a schedule, not on pull requests. The `fuzz` job in
 [`.github/workflows/nightly-sanitizers.yml`](../.github/workflows/nightly-sanitizers.yml)
-runs nightly (03:00 UTC, and on manual dispatch) on the default branch, with
-one matrix entry per target (all six). Each entry:
+runs once a day on the default branch (cron `0 3 * * *`; GitHub can start
+scheduled runs hours late) and on manual dispatch, with one matrix entry per
+target (all six). Each entry:
 
 - builds the target with clang-20 under ASan + UBSan;
 - starts from the checked-in seed corpus in `fuzz/corpus/<target>/` only.
