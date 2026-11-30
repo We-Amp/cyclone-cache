@@ -86,6 +86,22 @@ OptimizationConfig default_config() {
   return config;
 }
 
+// A task signals the test from inside its body, but the worker counts it as
+// completed or failed only after the body returns.  A counter read right after
+// that signal can therefore still be short; poll until `settled` holds (or the
+// deadline passes) and return the snapshot for the caller to check.
+template <typename Pred>
+ThreadPoolStats wait_for_stats(const AdaptiveThreadPool& pool, Pred settled) {
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  auto stats = pool.stats();
+  while (!settled(stats) && std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    stats = pool.stats();
+  }
+  return stats;
+}
+
 }  // namespace
 
 TEST_CASE("AdaptiveThreadPool basic lifecycle", "[pool][optimization]") {
@@ -401,13 +417,10 @@ TEST_CASE("AdaptiveThreadPool survives a throwing task",
   next_ran.wait();
   REQUIRE(pool.thread_count() == 1);
 
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (pool.stats().tasks_failed != 1 &&
-         std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
-
-  auto stats = pool.stats();
+  // next_ran fires inside the second task, before the worker counts it.
+  auto stats = wait_for_stats(pool, [](const ThreadPoolStats& s) {
+    return s.tasks_failed == 1 && s.tasks_completed == 1;
+  });
   REQUIRE(stats.tasks_failed == 1);
   REQUIRE(stats.tasks_completed == 1);
 
@@ -430,10 +443,10 @@ TEST_CASE("AdaptiveThreadPool statistics", "[pool][optimization]") {
   }
 
   done.wait();
-  std::this_thread::sleep_for(
-      std::chrono::milliseconds(50));  // Let stats update
 
-  auto stats = pool.stats();
+  auto stats = wait_for_stats(pool, [&](const ThreadPoolStats& s) {
+    return s.tasks_completed == num_tasks;
+  });
   REQUIRE(stats.tasks_started == num_tasks);
   REQUIRE(stats.tasks_completed == num_tasks);
   REQUIRE(stats.current_threads >= 1);
@@ -543,7 +556,9 @@ TEST_CASE("AdaptiveThreadPool stress test",
 
   REQUIRE(completed.load() == num_tasks);
 
-  auto stats = pool.stats();
+  auto stats = wait_for_stats(pool, [&](const ThreadPoolStats& s) {
+    return s.tasks_completed == num_tasks;
+  });
   REQUIRE(stats.tasks_completed == num_tasks);
 
   provider.signal_stop();
