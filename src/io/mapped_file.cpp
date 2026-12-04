@@ -173,9 +173,13 @@ class PosixMappedFile : public MappedFile {
 #ifdef MADV_RANDOM
     (void)madvise(_persistent_base, _persistent_size, MADV_RANDOM);
 #endif
-#ifdef MADV_HUGEPAGE
-    (void)madvise(_persistent_base, _persistent_size, MADV_HUGEPAGE);
-#endif
+    // No MADV_HUGEPAGE here, deliberately.  This mapping is MAP_SHARED and
+    // is written by small scattered stores (directory entries, document
+    // header fields such as hit counts).  Where the filesystem supports
+    // large page-cache folios (xfs, and ext4 on recent kernels), the hint
+    // makes faults allocate PMD-sized (2 MiB) folios, and dirty tracking is
+    // per folio: an 8-byte store then dirties 2 MiB, and the next fsync,
+    // msync or writeback writes all of it.  Do not add it back.
     return {};
   }
 

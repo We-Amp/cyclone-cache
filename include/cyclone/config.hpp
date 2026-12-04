@@ -477,6 +477,21 @@ struct CacheConfig {
       10000};                      // Flush key immediately if hits exceed this
   bool enable_hit_tracking{true};  // Enable persistent hit tracking
 
+  // fsync every volume after each hit-count flush cycle (opt-in, default
+  // off).  Hit counts are stored through the shared volume mapping, so
+  // other processes that map the same file see them at once (Linux, macOS,
+  // Windows) without a sync; durability of the directory and the data is
+  // the DirectorySyncer's job (directory_sync_interval), and readers
+  // validate magic, key and CRC, so a lost hit count costs nothing but the
+  // count.  The per-cycle fsync forced writeback of every dirty page in the
+  // volume once per hit_flush_interval, which on a busy cache is steady
+  // write I/O for no correctness gain.  Turn it on only where the volume
+  // file is shared through a filesystem that does not keep shared mappings
+  // coherent across clients without a sync.  CacheStats::hit_flush_fsyncs
+  // counts these fsyncs and stays 0 while this is off.  C++ only (not in
+  // the C API).
+  bool fsync_after_hit_flush = false;
+
   // Small-object tier (opt-in, 0 = disabled).
   //
   // When > 0, the first added default volume is split: this percentage of its
@@ -737,6 +752,10 @@ struct CacheConfig {
   }
   CacheConfig &set_write_behind(bool enable) {
     write_behind = enable;
+    return *this;
+  }
+  CacheConfig &set_fsync_after_hit_flush(bool enable) {
+    fsync_after_hit_flush = enable;
     return *this;
   }
   CacheConfig &set_directory_sync_interval(std::chrono::milliseconds val) {

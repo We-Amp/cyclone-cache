@@ -242,6 +242,7 @@ if(CYCLONE_BUILD_TESTS)
     tests/integration/test_write_lock_liveness.cpp
     tests/integration/test_exit_with_open_cache.cpp
     tests/integration/test_fork_storm.cpp
+    tests/integration/test_shared_mapping_writes.cpp
     tests/unit/test_signal_child.cpp
     tests/support/sigchld_default.cpp
   )

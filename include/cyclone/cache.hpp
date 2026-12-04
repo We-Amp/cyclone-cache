@@ -50,7 +50,8 @@ struct CacheStats {
   uint64_t hit_flush_successes = 0;
   uint64_t hit_flush_failures = 0;
   uint64_t hit_flush_total_delta = 0;  // Sum of all flushed hit deltas
-  uint64_t hit_flush_fsyncs = 0;  // Number of fsync calls after flush cycles
+  uint64_t hit_flush_fsyncs = 0;       // fsyncs after flush cycles (opt-in:
+                                       // CacheConfig::fsync_after_hit_flush)
   // Deltas dropped because the cross-process write lock was contended or a
   // wrap raced the resolve; best-effort by contract, but surfaced so the
   // drop is observable rather than silently counted as a success.

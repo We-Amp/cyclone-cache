@@ -439,8 +439,11 @@ so read handles (via read anchors) keep the mapping alive.
 - **Reads** map the page-aligned region containing the document and return a span; the OS page cache makes a hot hit zero-copy.
 - **Writes** use `pwrite` (clear durability semantics, no torn-write risk), never mmap stores.
 
-**Readahead policy.** The whole-volume mapping is advised `MADV_RANDOM` (plus
-`MADV_HUGEPAGE`) once at open. That is the right default for 4 KB HTTP
+**Readahead policy.** The whole-volume mapping is advised `MADV_RANDOM` once
+at open. It is deliberately not advised `MADV_HUGEPAGE`: the mapping is
+shared and written by small stores, and where the filesystem uses large
+page-cache folios the hint makes each such store dirty a 2 MiB folio, which
+the next sync then writes in full. `MADV_RANDOM` is the right default for 4 KB HTTP
 objects — no readahead pollution, no wasted I/O around a random hit — but it
 also suppresses readahead for large documents, so a cold multi-megabyte read
 degenerates into one serial page fault per page (≈512 of them for a 2 MiB
@@ -886,7 +889,7 @@ the owner writes a stripe**, every process reads every stripe through the mmap
 directory.
 
 - **Creator-init race** (the two-stage `O_EXCL` open in `Volume::open`) — `O_CREAT|O_EXCL` picks a creator; an **exclusive file lock** is held across validate + reset + `init_stripes`, so non-creators block until the volume is fully initialized (the header is published *last*). A crash releases the kernel lock and the next opener repairs.
-- **fsync** — multi-process mode no longer force-enables `sync_on_write` (forcing it made every write `fsync` the shared inode — an fsync convoy until the fix). Per-write `fsync` now happens **only** when `sync_on_write` (default **false**) is explicitly set, in any mode. Durability comes from the periodic `DirectorySyncer` (`directory_sync_interval`, default 30 s; data fd fsync'd *before* the directory msync) plus one `fsync` per HitTracker flush cycle; the CRC read gauntlet downgrades any torn/unsynced entry to a miss.
+- **fsync** — multi-process mode no longer force-enables `sync_on_write` (forcing it made every write `fsync` the shared inode — an fsync convoy until the fix). Per-write `fsync` now happens **only** when `sync_on_write` (default **false**) is explicitly set, in any mode. Durability comes from the periodic `DirectorySyncer` (`directory_sync_interval`, default 30 s; data fd fsync'd *before* the directory msync) plus, only when `CacheConfig::fsync_after_hit_flush` is set (default **false**), one `fsync` per HitTracker flush cycle; the CRC read gauntlet downgrades any torn/unsynced entry to a miss.
 - **Cross-process lease/borrow state** lives in the mmap `Header` slots, **frozen at version 1** (`MmapDirectory::Header`, frozen-slot static_asserts). An old-build reader that doesn't count borrows degrades a rolling upgrade to lease-timestamp-only protection (documented at the `Header` borrow-slot comment).
 
 ## Data Flow
