@@ -8478,8 +8478,8 @@ std::expected<void, CacheError> Volume::update_hit_count_sync(
   _mapped_file->unmap_region(*region);  // AFTER the lock is released (M1)
 
   // Note: no fsync here (write amplification).  Hit counts are best-effort and
-  // reach peers via the once-per-flush-cycle fsync_volume(); a dropped delta
-  // (Busy) is surfaced to the caller for the contention counter.
+  // reach peers through the shared mapping as soon as they are stored; a
+  // dropped delta (Busy) is surfaced to the caller for the contention counter.
   return result;
 }
 

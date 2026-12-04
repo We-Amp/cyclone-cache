@@ -639,7 +639,8 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - The fsync of every volume after each hit-count flush cycle is now opt-in,
   through `CacheConfig::fsync_after_hit_flush` (default off; C++ only). Hit
   counts are stored through the shared mapping, so other processes see them
-  without it, and durability stays with the periodic directory sync. Leaving
+  without it. Durability stays with the directory sync in multi-process mode
+  (every `directory_sync_interval` and a final pass on `stop()`). Leaving
   it off removes a once-per-second write burst on a busy cache. Turn it on
   only where the volume file is shared through a filesystem that does not
   keep shared mappings coherent across clients. `hit_flush_fsyncs` stays 0

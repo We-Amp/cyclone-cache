@@ -60,8 +60,10 @@ using HitFlushCallback =
                        uint32_t hit_delta, int64_t last_access_ms)>;
 
 // Callback invoked once at the end of flush_now() after all per-key callbacks
-// complete (only when at least one key was flushed successfully).  Allows
-// batching a single fsync per flush cycle instead of per-key.
+// complete (only when at least one key was flushed successfully).  Cache uses
+// it for the opt-in per-cycle fsync (CacheConfig::fsync_after_hit_flush);
+// peers do not need it to see hit counts, which are stored through the shared
+// mapping.
 using HitFlushBatchDoneCallback = std::function<void()>;
 
 // Configuration for the hit tracker

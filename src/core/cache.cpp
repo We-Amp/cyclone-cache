@@ -691,10 +691,12 @@ std::expected<void, CacheError> Cache::start() {
     // The fsync after a flush cycle is opt-in
     // (CacheConfig::fsync_after_hit_flush, default off).  Hit counts are
     // stored through the shared volume mapping, so peers that map the same
-    // file see them at once on Linux, macOS and Windows; durability is owned
-    // by the DirectorySyncer below (directory_sync_interval) and the sync
-    // when a volume closes, and readers validate magic, key and CRC, so an
-    // unsynced hit count can only be lost, never misread.  A per-cycle fsync
+    // file see them at once on Linux, macOS and Windows.  Durability is owned
+    // by the DirectorySyncer below, in multi-process mode only: a pass every
+    // directory_sync_interval and a final pass on stop() (Volume::close()
+    // does not sync).  Otherwise hit counts reach disk through ordinary
+    // writeback.  Readers validate magic, key and CRC, so an unsynced hit
+    // count can only be lost, never misread.  A per-cycle fsync
     // forced writeback of every dirty page in the volume once per
     // hit_flush_interval for no correctness gain.  It remains for volume files
     // shared through a filesystem without coherent shared mappings (some

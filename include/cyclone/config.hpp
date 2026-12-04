@@ -481,7 +481,8 @@ struct CacheConfig {
   // off).  Hit counts are stored through the shared volume mapping, so
   // other processes that map the same file see them at once (Linux, macOS,
   // Windows) without a sync; durability of the directory and the data is
-  // the DirectorySyncer's job (directory_sync_interval), and readers
+  // the DirectorySyncer's job in multi-process mode (a pass every
+  // directory_sync_interval and a final pass on stop()), and readers
   // validate magic, key and CRC, so a lost hit count costs nothing but the
   // count.  The per-cycle fsync forced writeback of every dirty page in the
   // volume once per hit_flush_interval, which on a busy cache is steady
