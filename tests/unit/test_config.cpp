@@ -324,6 +324,7 @@ void require_same_except_preset_fields(const CacheConfig &a,
   REQUIRE(a.hit_flush_interval == b.hit_flush_interval);
   REQUIRE(a.hit_flush_threshold == b.hit_flush_threshold);
   REQUIRE(a.enable_hit_tracking == b.enable_hit_tracking);
+  REQUIRE(a.fsync_after_hit_flush == b.fsync_after_hit_flush);
   REQUIRE(a.small_tier_percent == b.small_tier_percent);
   REQUIRE(a.gc_superseded_on_start == b.gc_superseded_on_start);
   REQUIRE(a.unlink_superseded_alternates == b.unlink_superseded_alternates);

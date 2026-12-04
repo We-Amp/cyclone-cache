@@ -55,7 +55,7 @@ long current_pid() noexcept {
 // Background thread that periodically flushes persistent (mmap'd) cache
 // directories to disk.  Owns the bounded power-loss window documented on
 // Volume::sync_directory(): without it, directory durability would ride
-// along on the HitTracker flush fsync — which only fires when hits were
+// along on the opt-in HitTracker flush fsync — which only fires when hits were
 // actually flushed and disappears entirely when hit tracking is disabled.
 class DirectorySyncer {
  public:
@@ -687,18 +687,31 @@ std::expected<void, CacheError> Cache::start() {
     // start() spawns the background flush thread, which reads
     // _batch_done_callback in flush_now().  Setting the callback after start()
     // would be a race.
-    _impl->hit_tracker->set_batch_done_callback([impl]() {
-      // fsync each volume once per flush cycle so pwrite'd hit counts are
-      // visible to other processes (Docker virtiofs, NFS, etc.).
-      // This serves hit-count propagation ONLY — persistent-directory
-      // durability is owned by the DirectorySyncer above, so do not remove
-      // one because the other "already fsyncs".
-      for (auto &volume : impl->volumes) {
-        (void)volume->fsync_volume();  // Best-effort; ignore errors
-      }
-      impl->flush_stats.hit_flush_fsyncs.fetch_add(1,
-                                                   std::memory_order_relaxed);
-    });
+    //
+    // The fsync after a flush cycle is opt-in
+    // (CacheConfig::fsync_after_hit_flush, default off).  Hit counts are
+    // stored through the shared volume mapping, so peers that map the same
+    // file see them at once on Linux, macOS and Windows.  Durability is owned
+    // by the DirectorySyncer below, in multi-process mode only: a pass every
+    // directory_sync_interval and a final pass on stop() (Volume::close()
+    // does not sync).  Otherwise hit counts reach disk through ordinary
+    // writeback.  Readers validate magic, key and CRC, so an unsynced hit
+    // count can only be lost, never misread.  A per-cycle fsync
+    // forced writeback of every dirty page in the volume once per
+    // hit_flush_interval for no correctness gain.  It remains for volume files
+    // shared through a filesystem without coherent shared mappings (some
+    // network and virtualised filesystems).  Do not drop the DirectorySyncer
+    // because of this one, or the other way round: they serve different
+    // purposes.
+    if (_impl->config.fsync_after_hit_flush) {
+      _impl->hit_tracker->set_batch_done_callback([impl]() {
+        for (auto &volume : impl->volumes) {
+          (void)volume->fsync_volume();  // Best-effort; ignore errors
+        }
+        impl->flush_stats.hit_flush_fsyncs.fetch_add(1,
+                                                     std::memory_order_relaxed);
+      });
+    }
 
     _impl->hit_tracker->start(
         [impl](const CacheKey &key, AlternateId alternate_id,
@@ -740,9 +753,10 @@ std::expected<void, CacheError> Cache::start() {
   }
 
   // Start periodic directory sync for persistent (mmap'd) directories.
-  // This is an owned duty, not a side effect: the HitTracker flush fsync
-  // happens to cover the directory on Linux, but only when hit tracking is
-  // enabled AND hits were flushed that cycle.  See Volume::sync_directory().
+  // This is an owned duty, not a side effect: the opt-in HitTracker flush
+  // fsync (fsync_after_hit_flush, default off) happens to cover the directory
+  // on Linux, but only when it is on, hit tracking is enabled AND hits were
+  // flushed that cycle.  See Volume::sync_directory().
   if (mp_config.enabled && _impl->config.directory_sync_interval.count() > 0) {
     auto *impl = _impl.get();  // Capture raw pointer for callback
     _impl->directory_syncer = std::make_unique<DirectorySyncer>(

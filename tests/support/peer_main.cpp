@@ -81,7 +81,19 @@
 //                                 downstream embedder's smoke test).  Exit 0 is
 //                                 the contract; a sanitizer report, signal
 //                                 or hang is the finding.
+//   hitwatch <raw-path> <size-bytes> <key> <min-hits> <timeout-ms>
+//                                 open a Cache (multi-process, no RAM tier,
+//                                 hit tracking off so this process adds no
+//                                 hits of its own), say READY, then poll
+//                                 list_alternates_sync(<key>) until a
+//                                 document reports hit_count >= <min-hits>.
+//                                 Says "SEEN <n>" when it does, or
+//                                 "TIMEOUT <n>" (n = highest count seen, or
+//                                 -1 for none) after <timeout-ms>; then
+//                                 blocks until released.  Observes a peer's
+//                                 hit counts through the shared mapping.
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -94,6 +106,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <system_error>
 #include <thread>
 #include <vector>
@@ -194,6 +207,55 @@ int run_open(const char* path, unsigned long long size) {
   (*cache)->stop();
   // The Cache destructor closes the volume, which is the ONLY thing that
   // releases the lifetime lock (never an explicit unlock; see volume.cpp).
+  return 0;
+}
+
+int run_hitwatch(const char* path, unsigned long long size, const char* key,
+                 unsigned long long min_hits, unsigned long long timeout_ms) {
+  cyclone::CacheConfig config;
+  config.set_multi_process(0, 1);
+  config.set_ram_cache_size(0);
+  config.enable_hit_tracking = false;
+
+  auto cache = cyclone::Cache::create(config);
+  if (!cache.has_value()) {
+    say("ERR " + std::to_string(static_cast<int>(cache.error())));
+    return 1;
+  }
+  if (auto added = (*cache)->add_volume(path, static_cast<size_t>(size));
+      !added.has_value()) {
+    say("ERR " + std::to_string(static_cast<int>(added.error())));
+    return 1;
+  }
+  if (auto started = (*cache)->start(); !started.has_value()) {
+    say("ERR " + std::to_string(static_cast<int>(started.error())));
+    return 1;
+  }
+  say("READY");
+
+  const cyclone::CacheKey cache_key{std::string_view(key)};
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+  long long best = -1;
+  for (;;) {
+    if (auto alts = (*cache)->list_alternates_sync(cache_key);
+        alts.has_value()) {
+      for (const auto& alt : *alts) {
+        best = std::max(best, static_cast<long long>(alt.hit_count));
+      }
+    }
+    if (best >= 0 && static_cast<unsigned long long>(best) >= min_hits) {
+      say("SEEN " + std::to_string(best));
+      break;
+    }
+    if (std::chrono::steady_clock::now() >= deadline) {
+      say("TIMEOUT " + std::to_string(best));
+      break;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  }
+  wait_for_release();
+  (*cache)->stop();
   return 0;
 }
 
@@ -849,6 +911,11 @@ int main(int argc, char** argv) {
   if (argc >= 6 && std::strcmp(argv[1], "exitopen") == 0) {
     return run_exitopen(argv[2], std::strtoull(argv[3], nullptr, 10), argv[4],
                         argv[5]);
+  }
+  if (argc >= 7 && std::strcmp(argv[1], "hitwatch") == 0) {
+    return run_hitwatch(argv[2], std::strtoull(argv[3], nullptr, 10), argv[4],
+                        std::strtoull(argv[5], nullptr, 10),
+                        std::strtoull(argv[6], nullptr, 10));
   }
   if (argc >= 4 && std::strcmp(argv[1], "open") == 0) {
     return run_open(argv[2], std::strtoull(argv[3], nullptr, 10));

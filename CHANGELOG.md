@@ -21,6 +21,16 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Heavy write I/O from small cache updates on recent Linux kernels.** The
+  shared volume mapping is no longer advised `MADV_HUGEPAGE`. Where the
+  filesystem supports large page-cache folios (xfs, and ext4 on recent
+  kernels), the hint made faults bring in 2 MiB folios, and every small
+  in-place update (a hit count, a directory entry) then dirtied, and
+  eventually wrote, the whole 2 MiB. A steady low-rate workload could keep a
+  small disk saturated. The mapping keeps `MADV_RANDOM`. Cold reads now fault
+  in only the pages they touch instead of the 2 MiB around them, so a cold
+  hit reads far less from the device, while a cold pass that reads most of a
+  densely packed volume takes more, smaller faults.
 - An idle cache handle no longer wakes up about 20 times a second. The
   hit-count flusher and the directory syncer block until there is work (a
   hit, a hand-off, `stop()`) or their interval ends, instead of polling
@@ -626,6 +636,15 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- The fsync of every volume after each hit-count flush cycle is now opt-in,
+  through `CacheConfig::fsync_after_hit_flush` (default off; C++ only). Hit
+  counts are stored through the shared mapping, so other processes see them
+  without it. Durability stays with the directory sync in multi-process mode
+  (every `directory_sync_interval` and a final pass on `stop()`). Leaving
+  it off removes a once-per-second write burst on a busy cache. Turn it on
+  only where the volume file is shared through a filesystem that does not
+  keep shared mappings coherent across clients. `hit_flush_fsyncs` stays 0
+  while it is off.
 - C API error mapping: `InvalidConfiguration` now maps to
   `CYCLONE_INVALID_ARGUMENT`, `Closed` to `CYCLONE_NOT_INITIALIZED`,
   `AlternateNotFound` to `CYCLONE_NOT_FOUND` and `ChainCorrupted` to

@@ -175,7 +175,7 @@ struct CacheStats {
     uint64_t hit_flush_successes;
     uint64_t hit_flush_failures;
     uint64_t hit_flush_total_delta;     // Sum of all flushed hit deltas
-    uint64_t hit_flush_fsyncs;          // fsyncs after flush cycles
+    uint64_t hit_flush_fsyncs;          // fsyncs after flush cycles (opt-in)
     uint64_t hit_flush_lock_contended;  // Deltas dropped on lock contention
 
     // Durability (see below)
@@ -307,7 +307,8 @@ few directory entries for the object count; see `VolumeStats` in
 `fsyncs` counts every raw `fsync` on the volume files: per-write syncs when
 `VolumeConfig::sync_on_write` is set, the periodic `DirectorySyncer`
 (`directory_syncs` counts its completed cycles), HitTracker flushes
-(`hit_flush_fsyncs`), and syncs at initialisation and removal. With the
+(`hit_flush_fsyncs`, only with `CacheConfig::fsync_after_hit_flush`), and
+syncs at initialisation and removal. With the
 default `sync_on_write = false` it should grow at about the sync interval,
 not with the write rate; a rate that follows writes is an fsync convoy.
 
@@ -743,6 +744,15 @@ struct CacheConfig {
     // CacheStats::write_behind_ranges / write_behind_us.  See
     // doc/design/writer-admission-control.md.
     bool write_behind = false;
+
+    // Opt-in (default off): fsync every volume after each hit-count
+    // flush cycle.  Hit counts are stored through the shared mapping, so
+    // peers see them without a sync, and durability belongs to the
+    // directory syncer.  Only for volume files shared through a
+    // filesystem that does not keep shared mappings coherent across
+    // clients.  C++ only.  Fluent setter: set_fsync_after_hit_flush().
+    // Telemetry: CacheStats::hit_flush_fsyncs.
+    bool fsync_after_hit_flush = false;
 
     // The recommended configuration for an LLM KV-cache tier: the
     // defaults with fill_large_document_tail and write_behind on.  Not for
