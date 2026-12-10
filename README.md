@@ -291,8 +291,8 @@ the benchmark's pre-registered bar against LMDB on scan-polluted Zipf
 `CacheConfig::for_kv_tier()`** (`write_behind` and
 `fill_large_document_tail` on; Linux), it meets the bar on both patterns:
 hit p99 0.19× LMDB's while serving 1.55–1.66× as much, and a one-thread
-insert p99 of 4.6 ms against 10 ms for LMDB. The cost is a 6–22 % slower
-median hit and 18–31 % lower bulk-load throughput (round 7 of the
+insert p99 of 4.6 ms against 10 ms for LMDB. The cost is an 8–21 % slower
+median hit and 23–31 % lower bulk-load throughput (round 7 of the
 benchmark). It is not a general LMDB replacement: warm reads are in the
 same class, and writes match file-per-block at 512 KiB–2 MiB (about 1.5
 GB/s per thread) but trail it at 8–32 MiB.
@@ -369,8 +369,8 @@ recommends; wrap retention and the readahead settings keep their defaults,
 and sizing (`ram_cache_size`, `max_object_size`, `stripe_size`) stays
 yours. In the benchmark's churn runs (Linux, 2 MiB blocks, four threads)
 it cut the hit p99 by 52–67 % and the insert p99 by about three quarters
-against the defaults, and served 1.55–1.66× what LMDB served. Costs: a
-6–22 % slower median hit; 18–31 % lower bulk-load throughput for a store
+against the defaults, and served 1.55–1.66× what LMDB served. Costs: an
+8–21 % slower median hit; 23–31 % lower bulk-load throughput for a store
 filled once from empty; `write_behind` is Linux-only (a no-op elsewhere,
 where the preset only turns on the fill); and the write-back call can
 block the writing thread while the device is congested. **It is not for
