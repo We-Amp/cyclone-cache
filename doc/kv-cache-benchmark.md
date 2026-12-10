@@ -100,9 +100,11 @@ In more detail:
   served 3.48 / 2.40 GB/s. That is 1.55× and 1.66× LMDB, the first time
   the throughput clause is met on both patterns (on the medians). At one
   thread the insert p99 is 4.6 ms (default 17–19, LMDB 10–13). The cost is
-  a 6–22 % slower median hit. The fill alone fails both patterns. Round 7
-  recommends both options for KV-style writers on worker threads, as a KV
-  preset rather than a library-wide default
+  an 8–21 % slower median hit with both options (6–22 % with write-behind
+  alone) and 23–31 % lower bulk-load throughput (18–31 % with write-behind
+  alone). The fill alone fails both patterns. Round 7 recommends both
+  options for KV-style writers on worker threads, as a KV preset rather
+  than a library-wide default
   ([recommendation](#recommendation-which-options-should-default-on-for-kv-use)).
   That preset is now `CacheConfig::for_kv_tier()` (`kv_bench` /
   `kv_churn --preset kv`); the library defaults are unchanged.
@@ -124,8 +126,8 @@ In more detail:
 |---|---:|---|---|
 | Warm GET copy, 1 thread, macOS | 63.6 GB/s | LMDB 64.9, filedir 18.0 (round 1) | [3](#round-3-readahead-and-a-fast-crc32) |
 | Warm GET copy, 1 thread, Linux (DRAM-bound) | 9.18 GB/s | LMDB 9.45, filedir 5.72, RocksDB 2.41 | [7](#round-7-write-path-options-at-main-8809717) |
-| Cold first-touch GET, Linux | 2.77 GB/s | LMDB 2.57, filedir 1.46, RocksDB 0.81 | [7](#round-7-write-path-options-at-main-8809717) |
-| Cold restart GET, Linux | 2.75 GB/s | LMDB 2.52, filedir 1.44, RocksDB 0.81 | [7](#round-7-write-path-options-at-main-8809717) |
+| Cold first-touch GET, Linux | 2.76 GB/s | LMDB 2.63 (7-size cold command, n = 3 of 4). The 4-size sweep read 2.77 against 2.57 (n = 2 of 4), with filedir 1.46 and RocksDB 0.81; one excluded LMDB sweep run read 2.81 | [7](#round-7-write-path-options-at-main-8809717) |
+| Cold restart GET, Linux | 2.75 GB/s | LMDB 2.59 (7-size cold command, n = 3 of 4). The 4-size sweep read 2.75 against 2.52 (n = 2 of 4), with filedir 1.44 and RocksDB 0.81 | [7](#round-7-write-path-options-at-main-8809717) |
 | Cold first-touch, 64 KiB / 512 KiB / 8 MiB / 32 MiB, Linux | 2.48 / 2.81 / 3.25 / 3.41 GB/s | LMDB 1.80 / 2.10 / 2.54 / 2.58 | [7](#round-7-write-path-options-at-main-8809717) |
 | PUT, 1 thread, Linux, 512 KiB / 2 MiB / 32 MiB | 1.60 / 1.41 / 0.84 GB/s | filedir 1.46 / 1.49 / 1.38, RocksDB 0.43 / 0.39 / 0.41 | [7](#round-7-write-path-options-at-main-8809717) |
 | PUT with `write_behind`, 512 KiB / 2 MiB / 32 MiB | 1.25 / 1.21 / 0.60 GB/s | default 1.60 / 1.48 / 0.87 (same binary) | [7](#put-with-each-write-option-kv_bench-single-writer-fresh-store) |
@@ -149,7 +151,8 @@ Inference engines (vLLM, SGLang, TensorRT-LLM) keep the transformer key/value
 tensors of a prompt prefix so that a later request sharing that prefix skips
 recomputation. When GPU/CPU memory is full, those tensors are offloaded to a
 node-local storage tier through a "KV connector" (LMCache, vLLM's
-`SharedStorageConnector`, SGLang HiCache, NVIDIA Dynamo KVBM). The tier's job
+`ExampleConnector` (formerly `SharedStorageConnector`; an example
+connector), SGLang HiCache, NVIDIA Dynamo KVBM). The tier's job
 is simple: put a multi-megabyte blob under a hash, get it back fast, survive
 restarts, and let several worker processes on the node share it.
 
@@ -158,7 +161,7 @@ that role, not against the engines themselves.
 
 | Store | Why it is the right peer |
 |---|---|
-| `filedir` | one file per block, `mmap` on read — what `SharedStorageConnector` and HiCache's `file` backend effectively do |
+| `filedir` | one file per block, `mmap` on read: what vLLM's `ExampleConnector` (formerly `SharedStorageConnector`) and HiCache's `file` backend effectively do |
 | `filedir-read` | same layout, `pread` instead of `mmap` on read |
 | LMDB | mmap + zero-copy reads, single file, C — Cyclone's closest design cousin |
 | RocksDB (BlobDB) | the default reach-for key-value store |
@@ -2969,13 +2972,15 @@ Evidence (T=4, 2 MiB, 16 GiB tier in a 4 GiB cgroup, against the default):
 
 Costs, measured:
 
-- **The median hit is 6–22 % slower** (34–96 µs at T=4, 47–62 µs at T=1),
-  and the median insert with write-behind alone about 0.3 ms slower at
-  T=1.
+- **The median hit is 8–21 % slower** with both options (48–96 µs at
+  T=4, 48–60 µs at T=1), and 6–22 % slower with write-behind alone (34–96
+  µs at T=4, 47–62 µs at T=1). The median insert with write-behind
+  alone is about 0.3 ms slower at T=1.
   The pair recovers most of that insert median at T=4 (4.51 against 5.40
   ms) but not at T=1 (1.73 against 1.51 ms). The call holds each writer
   0.21 ms (T=1) to 0.34 ms (T=4) per 2 MiB insert.
-- **Bulk-load throughput falls 18–31 %** (`kv_bench` PUT). The default
+- **Bulk-load throughput falls 23–31 %** with both options, and 18–31 %
+  with write-behind alone (`kv_bench` PUT). The default
   defers the device writes of a load that fits in the dirty headroom, and
   write-behind makes the writer pay them. A KV tier that is filled once and
   read many times, from a cold start, will notice this. A tier under
@@ -3466,7 +3471,7 @@ through nvcc in `kv_gpu_cuda.cu`, behind the plain-C seam in
 | Keep the previous lap resolvable until it is actually overwritten ([design](design/wrap-retention.md)) | **Done**: implemented and on by default (`wrap_retention = false` is the flush opt-out); see [CHANGELOG](../CHANGELOG.md). Measured: at 16 GiB it meets the churn decision criteria (latency clause, both patterns, T=4), in rounds 5 and 6; flush mode stays partial | [Round 5](#round-5-re-benchmark-at-main-2aed24c): hit ratio 0.758 → 0.814 (`zipf`) and 0.640 → 0.686 (`zipf+scan`), matching the replay within 0.002; served +16 % at T=1, within noise at T=4; hit p99 0.27–0.37× LMDB's. [Round 6](#round-6-re-benchmark-at-main-b5c31e8), with it on by default: hit p99 0.45× (`zipf`, worst run pairing 0.52×) and 0.38× LMDB's at 1.24× and 1.14× its served GB/s |
 | Profile insert latency (miss+insert p50 4.0 ms vs 1.4–1.6 ms for the peers) | **Done** (#16): two fresh 2 MiB heap buffers per put and their ~1,000 page faults were most of it. Removed; T=1 miss+insert p50 4.41 → 1.49 ms (file-per-block 1.43, same day) | [Insert path](#insert-path-profile-issue-16) |
 | The one-thread insert tail (miss+insert p99 24 ms against 6 for file-per-block and 16 for LMDB) | **Opt-in** (`CacheConfig::fill_large_document_tail`, default off). Filling each large document's last page (no format or space change) removes the read: insert p99 26.1 → 15.2 ms at T=1, 57.3 → 30.1 at T=4. But the read was also back-pressure on a saturated device: hit p99 at T=4 rises 25 % (`zipf`) and 68 % (`zipf+scan`), and `zipf+scan` then fails the latency clause (0.64× LMDB). A synchronous read per insert restores the hit tail but gives back the T=1 gain. **With `write_behind` (opt-in, #43)** as well: insert p99 4.2 ms at T=1 and 11.0 / 12.5 at T=4, hit p99 8.4 / 10.5 ms at T=4, latency clause met on both patterns (0.22×, 0.25× LMDB). **Round 7** repeated it: both options together pass both patterns at T=4 in every run pairing (hit p99 0.19× LMDB's, served 1.55× / 1.66×), insert p99 4.6 ms at T=1 | [Round 6](#the-one-thread-insert-tail-24-ms-p99), [insert tail](#insert-tail-fill-the-last-page-issue-35), [writer admission](#writer-admission-issue-43), [round 7](#round-7-write-path-options-at-main-8809717) |
-| Make `write_behind` + `fill_large_document_tail` the default for KV use | **Decision pending.** Round 7 recommends both for KV writers on worker threads, as a KV preset rather than a library-wide default: PageSpeed's nginx writes run inline on the event loop and keep both off. Costs: median hit 6–22 % slower, bulk-load PUT 18–31 % lower, Linux only, one device measured | [Round 7 recommendation](#recommendation-which-options-should-default-on-for-kv-use) |
+| Make `write_behind` + `fill_large_document_tail` the default for KV use | **Decision pending.** Round 7 recommends both for KV writers on worker threads, as a KV preset rather than a library-wide default: PageSpeed's nginx writes run inline on the event loop and keep both off. Costs (both options): median hit 8–21 % slower, bulk-load PUT 23–31 % lower, Linux only, one device measured | [Round 7 recommendation](#recommendation-which-options-should-default-on-for-kv-use) |
 | Large-block puts: 8 MiB and 32 MiB behind file-per-block (round 7: 1.18 against 1.40, 0.84 against 1.38 GB/s) | Open; not profiled. Faster than round 5 at both sizes (1.01, 0.48) | [Round 6](#regressions-and-losses-since-round-5), [round 7](#round-7-write-path-options-at-main-8809717) |
 | Scan resistance or admission control on the disk tier | Open | [Round 4](#why-the-hit-ratio-and-where-it-comes-from): a scan costs every store about 12 points |
 
@@ -3560,6 +3565,15 @@ All rounds:
   warm-phase sample (about 1 µs); Cyclone hashes outside it. This does not
   matter at latencies of 100 µs and more, and slightly flatters Cyclone at
   the µs scale.
+- Every tree measured here advised the whole volume mapping
+  `MADV_HUGEPAGE` as well as `MADV_RANDOM`. The hint was in the code from
+  the first import until `bd2a0d9` (4 December 2026), which removed it. The
+  Linux numbers are from kernel 5.15, whose fault path did not act on that
+  hint for a file mapping. From Linux 5.18 (with transparent huge pages
+  built in), `MADV_HUGEPAGE` on a file mapping makes a fault read the
+  aligned 2 MiB around it, even under `MADV_RANDOM`. So a tree before
+  `bd2a0d9` on a 5.18 or newer kernel reads cold differently, and the cold
+  numbers here do not carry over to that combination.
 
 Rounds 3 and 3b:
 
