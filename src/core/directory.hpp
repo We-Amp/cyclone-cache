@@ -28,6 +28,7 @@
 #include <sanitizer/tsan_interface.h>
 #define CYCLONE_TSAN_ACQUIRE(addr) __tsan_acquire(addr)
 #define CYCLONE_TSAN_RELEASE(addr) __tsan_release(addr)
+#define CYCLONE_TSAN_ENABLED 1
 #else
 #define CYCLONE_TSAN_ACQUIRE(addr)
 #define CYCLONE_TSAN_RELEASE(addr)
@@ -36,6 +37,7 @@
 #include <sanitizer/tsan_interface.h>
 #define CYCLONE_TSAN_ACQUIRE(addr) __tsan_acquire(addr)
 #define CYCLONE_TSAN_RELEASE(addr) __tsan_release(addr)
+#define CYCLONE_TSAN_ENABLED 1
 #else
 #define CYCLONE_TSAN_ACQUIRE(addr)
 #define CYCLONE_TSAN_RELEASE(addr)
@@ -90,6 +92,29 @@ struct alignas(2) DirEntry {
 
 static_assert(sizeof(DirEntry) == DirEntry::kSize,
               "DirEntry must be exactly 10 bytes");
+
+#ifdef CYCLONE_TSAN_ENABLED
+// ThreadSanitizer dynamic annotations (provided by the TSan runtime).
+extern "C" void AnnotateIgnoreReadsBegin(const char *file, int line);
+extern "C" void AnnotateIgnoreReadsEnd(const char *file, int line);
+#endif
+
+// A seqlock reader's copy of a directory entry.  The copy may race a
+// writer's store to the same entry; the reader re-checks the bucket version
+// after the copy and discards it (and retries) when the version moved, so a
+// torn copy is never used.  ThreadSanitizer models the version handshake
+// (CYCLONE_TSAN_ACQUIRE/RELEASE) but not "copy, then discard", so under TSan
+// the copy runs inside an ignore range.  Without TSan this is a plain copy.
+inline DirEntry seqlock_copy(const DirEntry &entry) {
+#ifdef CYCLONE_TSAN_ENABLED
+  AnnotateIgnoreReadsBegin(__FILE__, __LINE__);
+  DirEntry copy = entry;
+  AnnotateIgnoreReadsEnd(__FILE__, __LINE__);
+  return copy;
+#else
+  return entry;
+#endif
+}
 
 // Outcome of the position leg of admission (see Stripe::admit_position in
 // volume.hpp).  kCurrent = an entry of the pass the snapshot is in, sitting
@@ -689,7 +714,7 @@ class Directory {
       bool should_stop = false;
 
       for (size_t i = 0; i < kEntriesPerBucket && !should_stop; ++i) {
-        DirEntry entry = bucket[i];  // Copy the entry
+        const DirEntry entry = seqlock_copy(bucket[i]);
 
         if (entry.is_empty()) {
           continue;

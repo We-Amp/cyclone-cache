@@ -225,7 +225,7 @@ std::optional<DirEntry> Directory::probe(const CacheKey &key) const {
     std::optional<DirEntry> result;
     const DirEntry *bucket = &_entries[bucket_idx * kEntriesPerBucket];
     for (size_t i = 0; i < kEntriesPerBucket && !result; ++i) {
-      DirEntry entry = bucket[i];  // Copy the entry
+      const DirEntry entry = seqlock_copy(bucket[i]);
       if (entry.is_empty()) {
         continue;
       }

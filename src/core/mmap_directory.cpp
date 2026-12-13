@@ -1072,7 +1072,7 @@ std::optional<DirEntry> MmapDirectory::probe(const CacheKey &key) const {
     bool found_match = false;
 
     for (size_t i = 0; i < kEntriesPerBucket; ++i) {
-      DirEntry entry = bucket[i];  // Copy the entry
+      const DirEntry entry = seqlock_copy(bucket[i]);
 
       if (entry.is_empty()) {
         continue;

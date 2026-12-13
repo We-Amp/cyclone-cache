@@ -169,6 +169,57 @@ int open_volume_fd(const std::string& path, bool create, bool exclusive) {
 
 namespace {
 
+// The header fields a concurrent in-place update may store into while a
+// document is being copied out of the shared mapping (update_hit_count_sync,
+// and the chain repoint of remove_alternate_sync, both via std::atomic_ref).
+// They sit back to back, outside the checksum.
+static_assert(Document::kHitCountOffset + sizeof(Document::hit_count) ==
+              Document::kNextAlternateOffsetPos);
+static_assert(Document::kNextAlternateOffsetPos +
+                  sizeof(Document::next_alternate_offset) ==
+              Document::kLastAccessOffset);
+static_assert(Document::kLastAccessOffset + sizeof(Document::last_access) ==
+              Document::kAlternateIdOffset);
+static_assert(sizeof(Document::hit_count) == sizeof(uint32_t));
+static_assert(sizeof(Document::next_alternate_offset) == sizeof(uint64_t));
+static_assert(sizeof(Document::last_access) == sizeof(int64_t));
+
+template <typename T>
+void append_atomic_field(std::vector<std::byte>& out, const std::byte* field) {
+  // NOLINTNEXTLINE(cppcoreguidelines-pro-type-const-cast)
+  const T v =
+      std::atomic_ref<T>(*reinterpret_cast<T*>(const_cast<std::byte*>(field)))
+          .load(std::memory_order_acquire);
+  const auto* bytes = reinterpret_cast<const std::byte*>(&v);
+  out.insert(out.end(), bytes, bytes + sizeof(T));
+}
+
+// Copy a whole document (header and content) out of the shared mapping into
+// `out`.  The three in-place updated header fields are loaded atomically, as
+// Document::deserialize does; every other byte is a plain copy.  A buffer
+// that is shorter than a header or not 8-aligned is never updated in place,
+// so it is copied plainly.
+void copy_document_bytes(std::span<const std::byte> src,
+                         std::vector<std::byte>& out) {
+  out.clear();
+  const bool aligned = reinterpret_cast<std::uintptr_t>(src.data()) % 8 == 0;
+  if (src.size() < Document::kHeaderSize || !aligned) {
+    out.assign(src.begin(), src.end());
+    return;
+  }
+  out.reserve(src.size());
+  const std::byte* base = src.data();
+  out.insert(out.end(), base, base + Document::kHitCountOffset);
+  append_atomic_field<uint32_t>(out, base + Document::kHitCountOffset);
+  append_atomic_field<uint64_t>(out, base + Document::kNextAlternateOffsetPos);
+  append_atomic_field<int64_t>(out, base + Document::kLastAccessOffset);
+  out.insert(out.end(), base + Document::kAlternateIdOffset, base + src.size());
+}
+
+}  // namespace
+
+namespace {
+
 #ifndef _WIN32
 // Write `parts` back to back at `offset`: the fill of one document written as
 // its head and its content from the caller's buffer, never joined into one
@@ -7759,7 +7810,7 @@ std::expected<ReadHandle, CacheError> Volume::read_alternate_sync(
 #endif
               const std::span<const std::byte> doc_bytes =
                   selected_mapped->subspan(0, doc_len);
-              ram_copy.assign(doc_bytes.begin(), doc_bytes.end());
+              copy_document_bytes(doc_bytes, ram_copy);
 #ifdef CYCLONE_TEST_SEAMS
               reader_seam(ReaderSeam::kRamCopied);
 #endif

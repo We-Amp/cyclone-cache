@@ -7,6 +7,7 @@
 #include <cstring>
 #include <filesystem>
 #include <limits>
+#include <mutex>
 #include <random>
 #include <thread>
 
@@ -436,11 +437,16 @@ TEST_CASE("Directory operations are thread-safe",
 
   std::atomic<int> successful_inserts{0};
   std::atomic<int> successful_probes{0};
+  // Directory writers are serialized by their owner (the stripe mutex in a
+  // Volume); readers are not.  Same here: concurrent readers against
+  // serialized writers.
+  std::mutex writer_mutex;
 
   auto writer = [&](int thread_id) {
     for (int i = 0; i < 100; ++i) {
       CacheKey key("thread-" + std::to_string(thread_id) + "-" +
                    std::to_string(i));
+      const std::lock_guard<std::mutex> lock(writer_mutex);
       if (dir.insert(key, static_cast<uint64_t>(thread_id * 1000 + i + 1) * 100,
                      512)) {
         ++successful_inserts;
