@@ -12,6 +12,7 @@
 
 #include "core/directory.hpp"
 #include "core/document.hpp"
+#include "core/volume.hpp"
 #include "core/write_buffer.hpp"
 #include "cyclone/cache.hpp"
 #include "cyclone/key.hpp"
@@ -324,6 +325,65 @@ TEST_CASE("Volume rejects zero size", "[security][config][integration]") {
 
   auto add_result = cache->add_volume(vol_config);
   // Either succeeds (auto-detects size) or fails gracefully
+}
+
+// An unsized open (size 0: take the size from the existing file) attaches to
+// a volume another process creates.  When there is no volume yet, the open
+// fails and must leave the directory as it was: no empty file at the volume's
+// name.
+TEST_CASE("Unsized volume open does not create the volume file",
+          "[security][config][volume]") {
+  TempCacheDir tmp("unsized");
+  const std::string path = tmp.path();
+
+  VolumeConfig config;
+  config.path = path;
+  config.size = 0;
+  Volume volume(config);
+  auto opened = volume.open();
+  REQUIRE_FALSE(opened.has_value());
+  CHECK(opened.error() == CacheError::InvalidArgument);
+  CHECK_FALSE(std::filesystem::exists(path));
+  CHECK(std::filesystem::is_empty(tmp.dir()));
+}
+
+TEST_CASE("Unsized cache start does not create a volume file",
+          "[security][config][volume]") {
+  TempCacheDir tmp("unsized_cache");
+
+  CacheConfig config;
+  auto cache_result = Cache::create(config);
+  REQUIRE(cache_result.has_value());
+  auto &cache = *cache_result;
+
+  VolumeConfig vol_config;
+  vol_config.path = tmp.path();
+  vol_config.size = 0;
+  REQUIRE(cache->add_volume(vol_config).has_value());
+  REQUIRE_FALSE(cache->start().has_value());
+  CHECK(std::filesystem::is_empty(tmp.dir()));
+}
+
+TEST_CASE("Unsized volume open attaches to an existing volume",
+          "[security][config][volume]") {
+  TempCacheDir tmp("unsized_attach");
+  const std::string path = tmp.path();
+  const size_t size = static_cast<size_t>(10 * 1024 * 1024);
+
+  {
+    VolumeConfig config;
+    config.path = path;
+    config.size = size;
+    Volume creator(config);
+    REQUIRE(creator.open().has_value());
+  }
+
+  VolumeConfig config;
+  config.path = path;
+  config.size = 0;
+  Volume attacher(config);
+  REQUIRE(attacher.open().has_value());
+  CHECK(attacher.config().size == size);
 }
 
 // =============================================================================
