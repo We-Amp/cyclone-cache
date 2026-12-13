@@ -5,8 +5,8 @@
 #
 # See: https://github.com/google/sanitizers/wiki/ThreadSanitizerSuppressions
 #
-# Every entry here is a known false positive with a stated reason.  Nothing in
-# this file covers a thread-teardown race: every Cache-owned thread (HitTracker
+# Any entry here must be a known false positive with a stated reason.  No
+# entry may cover a thread-teardown race: every Cache-owned thread (HitTracker
 # flush, OptimizationEngine monitor, AdaptiveThreadPool workers,
 # DirectorySyncer) is joined by Cache::stop() before the volumes are closed,
 # so a report that touches ~Stripe, Volume::close or a worker loop is a real
