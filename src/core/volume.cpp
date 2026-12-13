@@ -1890,29 +1890,56 @@ std::expected<void, CacheError> Volume::open() {
   // the same volume file concurrently.  O_EXCL ensures only one process
   // creates the file; others see EEXIST and open the existing file.
   bool created_new = false;
+  if (_config.size == 0) {
+    // Unsized: attach to an existing volume and take its size from the file.
+    // Never create the file here -- the open would fail on the zero size
+    // anyway, and an empty file left at the volume's name would get in the
+    // way of the process that creates and sizes the volume.
 #ifdef _WIN32
-  _fd = open_volume_fd(_config.path, /*create=*/true,
-                       /*exclusive=*/true);
-#else
-  _fd = CYCLONE_OPEN(
-      _config.path.c_str(),
-      O_RDWR | O_CREAT | O_EXCL | CYCLONE_NOINHERIT | CYCLONE_VOLUME_OPEN_GUARD,
-      CYCLONE_OPEN_MODE);
-#endif
-  if (_fd >= 0) {
-    created_new = true;
-  } else if (errno == EEXIST) {
-    // File already exists — open normally without O_CREAT to avoid racing
-    // another process's initialization.  We re-add O_CREAT as a fallback so
-    // that the call matches the original semantics for corner cases (e.g. the
-    // file was deleted between our two open() calls).
-#ifdef _WIN32
-    _fd = open_volume_fd(_config.path, /*create=*/true,
+    _fd = open_volume_fd(_config.path, /*create=*/false,
                          /*exclusive=*/false);
 #else
-    _fd = CYCLONE_OPEN(_config.path.c_str(), CYCLONE_OPEN_FLAGS,
+    _fd = CYCLONE_OPEN(_config.path.c_str(),
+                       O_RDWR | CYCLONE_NOINHERIT | CYCLONE_VOLUME_OPEN_GUARD);
+#endif
+    if (_fd < 0 && errno == ENOENT) {
+      // No volume to attach to.  Report what the creating open reported
+      // before, without creating the file: a missing file in an existing
+      // directory is the zero size (InvalidArgument), a missing directory
+      // an I/O error.
+      std::error_code ec;
+      const std::filesystem::path dir =
+          utf8_to_path(_config.path).parent_path();
+      if (dir.empty() || std::filesystem::is_directory(dir, ec)) {
+        return make_unexpected(CacheError::InvalidArgument);
+      }
+      return make_unexpected(CacheError::IoError);
+    }
+  } else {
+#ifdef _WIN32
+    _fd = open_volume_fd(_config.path, /*create=*/true,
+                         /*exclusive=*/true);
+#else
+    _fd = CYCLONE_OPEN(_config.path.c_str(),
+                       O_RDWR | O_CREAT | O_EXCL | CYCLONE_NOINHERIT |
+                           CYCLONE_VOLUME_OPEN_GUARD,
                        CYCLONE_OPEN_MODE);
 #endif
+    if (_fd >= 0) {
+      created_new = true;
+    } else if (errno == EEXIST) {
+      // File already exists — open normally without O_CREAT to avoid racing
+      // another process's initialization.  We re-add O_CREAT as a fallback
+      // so that the call matches the original semantics for corner cases
+      // (e.g. the file was deleted between our two open() calls).
+#ifdef _WIN32
+      _fd = open_volume_fd(_config.path, /*create=*/true,
+                           /*exclusive=*/false);
+#else
+      _fd = CYCLONE_OPEN(_config.path.c_str(), CYCLONE_OPEN_FLAGS,
+                         CYCLONE_OPEN_MODE);
+#endif
+    }
   }
 
   if (_fd < 0) {
