@@ -307,6 +307,9 @@ struct CacheConfig {
   // max_object_size below, where the C layer maps 0 to the default.
   size_t ram_cache_size = 256_MB;
   RamCacheType ram_cache_type = RamCacheType::CLFUS;
+  // max_mapped_size and directory_entry_overhead have no effect: the cache
+  // does not read them.  Kept so existing code that sets them still
+  // compiles.
   size_t max_mapped_size = 256_MB;
   size_t directory_entry_overhead = 10;
 
@@ -319,6 +322,9 @@ struct CacheConfig {
   // UINT64_MAX = disabled), and differently again from ram_cache_size
   // above; see CycloneCacheConfig::max_object_size for that mapping.
   size_t max_object_size = 64_MB;
+  // The five fields below (target_frag_size through gc_evacuate_threshold)
+  // have no effect: the cache does not read them.  Kept so existing code
+  // that sets them still compiles.
   size_t target_frag_size = 1_MB;
   double avg_object_size = 8_KB;
   double bucket_multiplier = 1.0;
@@ -336,6 +342,9 @@ struct CacheConfig {
   bool enable_checksum = true;
   bool verify_checksum_on_read =
       true;  // Verify CRC-32C on every read (disable for perf)
+  // enable_compression and io_queue_depth have no effect: the cache never
+  // compresses what it stores and does not read either field.  Kept so
+  // existing code that sets them still compiles.
   bool enable_compression = false;
   int io_queue_depth = 64;
 
@@ -715,6 +724,7 @@ struct CacheConfig {
     ram_cache_type = type;
     return *this;
   }
+  // No effect; see max_mapped_size.
   CacheConfig &set_max_mapped_size(size_t size) {
     max_mapped_size = size;
     return *this;
