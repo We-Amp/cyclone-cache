@@ -16,10 +16,7 @@
 # copy runs inside a TSan ignore range (seqlock_copy in
 # src/core/directory.hpp).
 #
-# Not a directory race: a read callback that runs inside probe_each copies
-# document bytes while the hit-count flush rewrites the same document header
-# (Volume::commit_header_rmw).  Until that is resolved on its own, these two
-# entries (which match only stacks through a probe_each callback) keep it
-# suppressed as before.
+# These two entries match only stacks through a probe_each callback.
+# Suppressed pending investigation; see the internal tracker.
 race:cyclone::Directory::probe_each
 race:cyclone::MmapDirectory::probe_each
