@@ -16,7 +16,6 @@
 # copy runs inside a TSan ignore range (seqlock_copy in
 # src/core/directory.hpp).
 #
-# These two entries match only stacks through a probe_each callback.
-# Suppressed pending investigation; see the internal tracker.
+# These two entries match only stacks through a probe_each callback. Suppressed pending investigation.
 race:cyclone::Directory::probe_each
 race:cyclone::MmapDirectory::probe_each
