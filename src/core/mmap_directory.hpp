@@ -31,6 +31,7 @@
 #include <sanitizer/tsan_interface.h>
 #define CYCLONE_TSAN_ACQUIRE(addr) __tsan_acquire(addr)
 #define CYCLONE_TSAN_RELEASE(addr) __tsan_release(addr)
+#define CYCLONE_TSAN_ENABLED 1
 #else
 #define CYCLONE_TSAN_ACQUIRE(addr)
 #define CYCLONE_TSAN_RELEASE(addr)
@@ -39,6 +40,7 @@
 #include <sanitizer/tsan_interface.h>
 #define CYCLONE_TSAN_ACQUIRE(addr) __tsan_acquire(addr)
 #define CYCLONE_TSAN_RELEASE(addr) __tsan_release(addr)
+#define CYCLONE_TSAN_ENABLED 1
 #else
 #define CYCLONE_TSAN_ACQUIRE(addr)
 #define CYCLONE_TSAN_RELEASE(addr)
@@ -1205,7 +1207,7 @@ bool MmapDirectory::probe_each_impl(const CacheKey &key,
     bool should_stop = false;
 
     for (size_t i = 0; i < kEntriesPerBucket && !should_stop; ++i) {
-      DirEntry entry = bucket[i];  // Copy the entry
+      const DirEntry entry = seqlock_copy(bucket[i]);
 
       if (entry.is_empty()) {
         continue;

@@ -12,20 +12,14 @@
 # so a report that touches ~Stripe, Volume::close or a worker loop is a real
 # bug and must not be suppressed.
 
-# MmapDirectory::probe vs clear/insert — seqlock-protected access that
-# TSan cannot reason about (uses atomic seq + data fence pattern).
-race:cyclone::MmapDirectory::probe
-race:cyclone::MmapDirectory::clear
-race:cyclone::MmapDirectory::insert
-
-# In-memory Directory — same per-bucket seqlock pattern as MmapDirectory
-# (readers copy raw DirEntry words between version loads + acquire fences;
-# writers publish odd/even version transitions).  The reader side inlines
-# into probe/probe_each callers, so suppress on the writer-side mutators
-# (one matching frame in either stack suppresses the report) plus the
-# reader entry points.
-race:cyclone::Directory::probe
+# The directory seqlock readers themselves need no entry: the racing entry
+# copy runs inside a TSan ignore range (seqlock_copy in
+# src/core/directory.hpp).
+#
+# Not a directory race: a read callback that runs inside probe_each copies
+# document bytes while the hit-count flush rewrites the same document header
+# (Volume::commit_header_rmw).  Until that is resolved on its own, these two
+# entries (which match only stacks through a probe_each callback) keep it
+# suppressed as before.
 race:cyclone::Directory::probe_each
-race:cyclone::Directory::insert
-race:cyclone::Directory::remove
-race:cyclone::Directory::remove_at
+race:cyclone::MmapDirectory::probe_each

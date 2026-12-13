@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2024-2026 We-Amp B.V.
 
+#include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -618,4 +621,66 @@ TEST_CASE("MmapDirectory insert publishes the fill serial",
   auto dir_opt = MmapDirectory::init(std::span<std::byte>(region), kBuckets);
   REQUIRE(dir_opt.has_value());
   check_fill_serial_published(*dir_opt);
+}
+
+// Seqlock readers against a live writer on ONE bucket: every probe races the
+// writer's entry stores.  The readers discard a copy taken while the bucket
+// version moved, so they only ever see whole entries.  Under ThreadSanitizer
+// this runs without any suppression for the directory: the racing entry copy
+// is annotated (seqlock_copy), so a report here is a real race.
+namespace {
+template <typename Dir>
+void hammer_one_bucket(Dir &writer_dir, const Dir &reader_dir) {
+  constexpr int kWrites = 5000;
+  const CacheKey key("seqlock-reader-vs-writer");
+  std::atomic<bool> done{false};
+  std::atomic<int> torn{0};
+
+  auto reader = [&] {
+    while (!done.load(std::memory_order_acquire)) {
+      if (auto e = reader_dir.probe(key)) {
+        // The writer only stores offsets that are multiples of 512.
+        if (e->offset() == 0 || e->offset() % 512 != 0) {
+          ++torn;
+        }
+      }
+      (void)reader_dir.probe_each(key, [&](const DirEntry &e) {
+        if (e.offset() == 0 || e.offset() % 512 != 0) {
+          ++torn;
+        }
+        return true;
+      });
+    }
+  };
+  std::thread r1(reader);
+  std::thread r2(reader);
+  for (int i = 1; i <= kWrites; ++i) {
+    (void)writer_dir.insert(key, static_cast<uint64_t>(i) * 512, 512);
+    if (i % 7 == 0) {
+      (void)writer_dir.remove(key);
+    }
+  }
+  done.store(true, std::memory_order_release);
+  r1.join();
+  r2.join();
+  REQUIRE(torn.load() == 0);
+}
+}  // namespace
+
+TEST_CASE("Directory seqlock readers against a live writer",
+          "[directory][concurrency]") {
+  Directory dir(1);
+  hammer_one_bucket(dir, dir);
+}
+
+TEST_CASE("MmapDirectory seqlock readers against a live writer",
+          "[mmap_directory][concurrency]") {
+  constexpr size_t kBuckets = 1;
+  std::vector<std::byte> region(MmapDirectory::required_size(kBuckets),
+                                std::byte{0});
+  auto writer = MmapDirectory::init(std::span<std::byte>(region), kBuckets);
+  REQUIRE(writer.has_value());
+  auto reader = MmapDirectory::open(std::span<std::byte>(region));
+  REQUIRE(reader.has_value());
+  hammer_one_bucket(*writer, *reader);
 }

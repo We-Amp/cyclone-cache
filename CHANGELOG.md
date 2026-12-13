@@ -21,6 +21,9 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- ThreadSanitizer no longer reports the directory's lock-free lookups
+  (`Directory`/`MmapDirectory` probe) as data races, so embedders no longer
+  need TSan suppressions for them. Builds without TSan are unchanged.
 - **Heavy write I/O from small cache updates on recent Linux kernels.** The
   shared volume mapping is no longer advised `MADV_HUGEPAGE`. Where the
   filesystem supports large page-cache folios (xfs, and ext4 on recent
