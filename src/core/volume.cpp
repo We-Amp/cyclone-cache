@@ -1903,8 +1903,17 @@ std::expected<void, CacheError> Volume::open() {
                        O_RDWR | CYCLONE_NOINHERIT | CYCLONE_VOLUME_OPEN_GUARD);
 #endif
     if (_fd < 0 && errno == ENOENT) {
-      // No volume to attach to: same result as before, without the file.
-      return make_unexpected(CacheError::InvalidArgument);
+      // No volume to attach to.  Report what the creating open reported
+      // before, without creating the file: a missing file in an existing
+      // directory is the zero size (InvalidArgument), a missing directory
+      // an I/O error.
+      std::error_code ec;
+      const std::filesystem::path dir =
+          utf8_to_path(_config.path).parent_path();
+      if (dir.empty() || std::filesystem::is_directory(dir, ec)) {
+        return make_unexpected(CacheError::InvalidArgument);
+      }
+      return make_unexpected(CacheError::IoError);
     }
   } else {
 #ifdef _WIN32

@@ -347,6 +347,21 @@ TEST_CASE("Unsized volume open does not create the volume file",
   CHECK(std::filesystem::is_empty(tmp.dir()));
 }
 
+TEST_CASE("Unsized volume open under a missing directory creates nothing",
+          "[security][config][volume]") {
+  TempCacheDir tmp("unsized_nodir");
+  const std::filesystem::path dir = tmp.dir() / "missing";
+
+  VolumeConfig config;
+  config.path = (dir / "cyclone.dat").string();
+  config.size = 0;
+  Volume volume(config);
+  auto opened = volume.open();
+  REQUIRE_FALSE(opened.has_value());
+  CHECK(opened.error() == CacheError::IoError);
+  CHECK_FALSE(std::filesystem::exists(dir));
+}
+
 TEST_CASE("Unsized cache start does not create a volume file",
           "[security][config][volume]") {
   TempCacheDir tmp("unsized_cache");
