@@ -51,6 +51,10 @@ jobs:
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
+          # Without a restored TRAP cache the C/C++ finalize step aborts on
+          # the missing cache directory; the build is small enough that the
+          # cache buys nothing.
+          trap-caching: false
       - name: Build
         if: matrix.build-mode == 'manual'
         run: |
