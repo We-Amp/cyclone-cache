@@ -148,7 +148,9 @@ jobs:
         run: |
           "$CMAKE_CXX_COMPILER_LAUNCHER" --zero-stats > /dev/null
           rc=0
-          cmake --build build --config Release -j || rc=$?
+          # Bounded: a bare -j makes make start every compile at once, and with
+          # a cold compiler cache that runs the Linux runner out of memory.
+          cmake --build build --config Release -j 4 || rc=$?
           "$CMAKE_CXX_COMPILER_LAUNCHER" --show-stats --verbose
           exit "$rc"
       # Saved right after the build (not in a post step) so a failing Test
@@ -262,7 +264,8 @@ jobs:
           -DCYCLONE_USE_BUNDLED_SHA256=OFF
           -DCYCLONE_BUILD_BENCHMARKS=OFF -DCYCLONE_BUILD_EXAMPLES=OFF
       - name: Build
-        run: cmake --build build --target cyclone-tests cyclone-test-peer -j
+        # Bounded for the reason given at the build step above.
+        run: cmake --build build --target cyclone-tests cyclone-test-peer -j 4
       - name: The key hash is OpenSSL's
         run: |
           grep -q '^OPENSSL_CRYPTO_LIBRARY:' build/CMakeCache.txt
