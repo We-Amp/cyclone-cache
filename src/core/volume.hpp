@@ -290,11 +290,23 @@ std::string fingerprint_base_stem(const std::string &stem);
 // nullopt when `stem` is not fingerprinted or M does not fit 32 bits.
 std::optional<uint32_t> fingerprint_major(const std::string &stem);
 
-// Filesystems reclaim refuses (locks there are per client, so the lock proof
-// does not see a holder on another machine).  Linux statfs f_type magic, and
-// the BSD/macOS f_fstypename.
-bool reclaim_fs_magic_is_remote(uint64_t f_type);
-bool reclaim_fs_name_is_remote(const std::string &f_fstypename);
+// The filesystems reclaim works on: those known to be local, where the lock
+// proof sees every process that has a file open.  Elsewhere locks can be per
+// machine, so any other filesystem, known or not, is refused.  Linux statfs
+// f_type magic, and the BSD/macOS f_fstypename.
+bool reclaim_fs_magic_is_local(uint64_t f_type);
+bool reclaim_fs_name_is_local(const std::string &f_fstypename);
+
+// How many files one reclaim pass over a directory checks at most.
+inline constexpr size_t kMaxReclaimCandidates = 1024;
+
+// What tells one open file from every other on this machine: device and
+// inode, or on Windows the volume serial number and the file index.
+#ifndef _WIN32
+using FileIdentity = std::pair<dev_t, ino_t>;
+#else
+using FileIdentity = std::pair<uint64_t, uint64_t>;
+#endif
 
 // Reclaim's owner rule (POSIX): the file belongs to one of `owners`, or to
 // root when this process is root and the file has a valid volume header.
@@ -308,9 +320,7 @@ struct ReclaimLiveVolume {
   Tier tier = Tier::kDefault;
   std::optional<uint32_t> owner_uid;  // VolumeConfig::owner
   bool lock_degraded = false;         // Volume::lock_degraded_open()
-#ifndef _WIN32
-  std::pair<dev_t, ino_t> identity{};  // of the open file
-#endif
+  FileIdentity identity{};            // of the open file
 };
 
 // The body of reclaim_cache_files() (cyclone/reclaim.hpp) for one directory,
@@ -1754,14 +1764,12 @@ class Volume : public std::enable_shared_from_this<Volume> {
     return total;
   }
 
-#ifndef _WIN32
-  // Live backing-file identity (POSIX): {st_dev, st_ino} from fstat(_fd), or
-  // nullopt when _fd < 0 or fstat fails.  The superseded-file GC builds its
+  // Live backing-file identity, from the open descriptor, or nullopt when the
+  // volume is not open or the query fails.  The superseded-file GC builds its
   // keep-set from THIS normalized kernel identity, never from string paths --
   // an un-normalized path (symlink / ".." / relative alias) could miss a live
-  // file and let GC delete it.  POSIX-only: GC does not run on Windows.
-  [[nodiscard]] std::optional<std::pair<dev_t, ino_t>> backing_identity() const;
-#endif
+  // file and let GC delete it.
+  [[nodiscard]] std::optional<FileIdentity> backing_identity() const;
 
   Task<std::expected<ReadHandle, CacheError>> open_read(const CacheKey &key);
   Task<std::expected<WriteHandle, CacheError>> open_write(

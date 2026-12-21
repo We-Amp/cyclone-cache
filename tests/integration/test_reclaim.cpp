@@ -542,26 +542,32 @@ TEST_CASE("A file another cache has open is kept", "[reclaim][guard]") {
   CHECK_FALSE(exists(live_name(base, kOtherSize)));
 }
 
-TEST_CASE("Network and shared filesystems are recognized",
+TEST_CASE("Only known local filesystems are accepted",
           "[reclaim][guard][unit]") {
+  // ext4, xfs, btrfs, zfs, f2fs, bcachefs, tmpfs, ramfs, overlayfs.
+  for (const uint64_t magic :
+       {0xEF53ULL, 0x58465342ULL, 0x9123683EULL, 0x2FC12FC1ULL, 0xF2F52010ULL,
+        0xCA451A4EULL, 0x01021994ULL, 0x858458F6ULL, 0x794C7630ULL}) {
+    INFO(magic);
+    CHECK(reclaim_fs_magic_is_local(magic));
+  }
+  // nfs, smb, cifs, smb2, 9p, fuse, ceph, afs (two), gfs2, ocfs2, lustre,
+  // gpfs, beegfs; and one that nobody has.
   for (const uint64_t magic :
        {0x6969ULL, 0x517BULL, 0xFF534D42ULL, 0xFE534D42ULL, 0x01021997ULL,
         0x65735546ULL, 0x00C36400ULL, 0x5346414FULL, 0x6B414653ULL,
-        0x01161970ULL, 0x7461636FULL}) {
+        0x01161970ULL, 0x7461636FULL, 0x0BD00BD0ULL, 0x47504653ULL,
+        0x19830326ULL, 0x12345678ULL, 0x0ULL}) {
     INFO(magic);
-    CHECK(reclaim_fs_magic_is_remote(magic));
+    CHECK_FALSE(reclaim_fs_magic_is_local(magic));
   }
-  // ext4, xfs, btrfs, tmpfs, overlayfs, zfs.
-  for (const uint64_t magic : {0xEF53ULL, 0x58465342ULL, 0x9123683EULL,
-                               0x01021994ULL, 0x794C7630ULL, 0x2FC12FC1ULL}) {
-    INFO(magic);
-    CHECK_FALSE(reclaim_fs_magic_is_remote(magic));
+  for (const char* name : {"apfs", "hfs", "ufs", "zfs", "tmpfs"}) {
+    CHECK(reclaim_fs_name_is_local(name));
   }
-  for (const char* name : {"nfs", "smbfs", "afpfs", "webdav"}) {
-    CHECK(reclaim_fs_name_is_remote(name));
+  for (const char* name : {"nfs", "smbfs", "afpfs", "webdav", "macfuse", "acfs",
+                           "something", ""}) {
+    CHECK_FALSE(reclaim_fs_name_is_local(name));
   }
-  CHECK_FALSE(reclaim_fs_name_is_remote("apfs"));
-  CHECK_FALSE(reclaim_fs_name_is_remote("hfs"));
 }
 
 TEST_CASE("The owner rule", "[reclaim][guard][unit]") {
@@ -630,6 +636,27 @@ struct SeamReset {
   }
 };
 
+FileIdentity identity_of(const std::string& path) {
+  struct stat st{};
+  REQUIRE(::stat(path.c_str(), &st) == 0);
+  return {st.st_dev, st.st_ino};
+}
+
+// A volume configured as `base` that has the file at `path` open, without a
+// cache and so without its locks.
+ReclaimLiveVolume live_volume(const std::string& base,
+                              const std::string& path) {
+  ReclaimLiveVolume live;
+  live.configured_path = base;
+  live.file_path = path;
+  live.identity = identity_of(path);
+  return live;
+}
+
+std::string g_hook_dir;
+std::atomic<int> g_hook_calls{0};
+std::atomic<bool> g_locks_held{false};
+
 // One superseded file next to a live cache, and what a pass does to it.
 struct OneOldFile {
   TempCacheDir dir;
@@ -646,13 +673,16 @@ struct OneOldFile {
 
 }  // namespace
 
-TEST_CASE("Reclaim skips a network filesystem", "[reclaim][guard]") {
+TEST_CASE("Reclaim skips a filesystem not known to be local",
+          "[reclaim][guard]") {
   const SeamReset reset;
   OneOldFile t;
   write_volume_file(t.old_file);
   Volume::s_reclaim_fs_magic_for_test.store(0x6969);  // NFS
   CHECK(t.reclaim() == 0);
   Volume::s_reclaim_fs_magic_for_test.store(0x65735546);  // FUSE
+  CHECK(t.reclaim() == 0);
+  Volume::s_reclaim_fs_magic_for_test.store(0x12345678);  // unknown
   CHECK(t.reclaim() == 0);
   CHECK(exists(t.old_file));
   Volume::s_reclaim_fs_magic_for_test.store(0xEF53);  // ext4
@@ -667,18 +697,116 @@ TEST_CASE("A file of the live set is kept by identity alone",
   const std::string base = dir.path();
   const std::string file = live_name(base);
   write_volume_file(file, VolumeHeader::kFormatVersionMajor);
-  struct stat st{};
-  REQUIRE(::stat(file.c_str(), &st) == 0);
+  // Shows that this is the live set's directory, and lends the base name.
+  const std::string in_use = live_name(base, kOtherSize);
+  write_volume_file(in_use, VolumeHeader::kFormatVersionMajor);
+  const ReclaimLiveVolume here = live_volume(base, in_use);
   ReclaimLiveVolume live;
   live.configured_path = base;
   live.file_path = dir.path("elsewhere.dat");
-  live.identity = {st.st_dev, st.st_ino};
-  CHECK(reclaim_directory(dir.dir().string(), {live}, true, with_orphans())
-            .empty());
+  live.identity = identity_of(file);
+  CHECK(
+      reclaim_directory(dir.dir().string(), {here, live}, true, with_orphans())
+          .empty());
   CHECK(exists(file));
   live.identity.second += 1;
-  CHECK(reclaim_directory(dir.dir().string(), {live}, true, with_orphans())
+  CHECK(
+      reclaim_directory(dir.dir().string(), {here, live}, true, with_orphans())
+          .size() == 1);
+  CHECK_FALSE(exists(file));
+  CHECK(exists(in_use));
+}
+
+TEST_CASE("Nothing is removed from a directory that is not the live cache's",
+          "[reclaim][guard]") {
+  // The directory at the cache's path is not the one its volume is in.
+  TempCacheDir dir;
+  const fs::path used = dir.dir() / "cache";
+  const fs::path moved = dir.dir() / "moved";
+  REQUIRE(fs::create_directory(used));
+  const std::string base = (used / "cyclone.dat").string();
+  auto cache = started_cache(base);
+  fs::rename(used, moved);
+  REQUIRE(fs::create_directory(used));
+  write_volume_file(older_name(base));
+  const auto reclaim = [&](const fs::path& where) {
+    ReclaimOptions options = with_orphans(0s);
+    options.extra_base_stems = {"cyclone.dat"};
+    return reclaim_cache_files(where.string(), live_set({cache.get()}, true),
+                               options)
+        .size();
+  };
+  CHECK(reclaim(used) == 0);
+  SECTION("nor when it has a file of the volume's name") {
+    write_volume_file(live_name(base), VolumeHeader::kFormatVersionMajor);
+    CHECK(reclaim(used) == 0);
+    CHECK(exists(live_name(base)));
+  }
+  CHECK(exists(older_name(base)));
+  // With its own directory back, it works again.
+  fs::rename(used, dir.dir() / "aside");
+  fs::rename(moved, used);
+  write_volume_file(older_name(base));
+  CHECK(reclaim(used) == 1);
+  CHECK(exists(live_name(base)));
+}
+
+TEST_CASE("A volume whose file is gone from the directory lends no names",
+          "[reclaim][guard]") {
+  TempCacheDir dir;
+  const std::string one = dir.path("one.dat");
+  const std::string two = dir.path("two.dat");
+  auto first = started_cache(one);
+  auto second = started_cache(two);
+  REQUIRE(::unlink(live_name(two).c_str()) == 0);
+  write_volume_file(older_name(one));
+  write_volume_file(older_name(two));
+  CHECK(reclaim_cache_files(dir.dir().string(),
+                            live_set({first.get(), second.get()}, true),
+                            ReclaimOptions{})
             .size() == 1);
+  CHECK_FALSE(exists(older_name(one)));
+  CHECK(exists(older_name(two)));
+}
+
+TEST_CASE("One pass checks a limited number of files, and passes add up",
+          "[reclaim][guard]") {
+  TempCacheDir dir;
+  const std::string base = dir.path();
+  auto cache = started_cache(base);
+  // More files that stay than one pass checks, and a few that may go.
+  constexpr size_t kStay = kMaxReclaimCandidates * 2;
+  constexpr size_t kGo = 8;
+  const auto name = [&](size_t i) {
+    return format_name(base, VolumeHeader::kFormatVersionMajor + 1U +
+                                 static_cast<uint32_t>(i));
+  };
+  for (size_t i = 0; i < kStay; ++i) {
+    write_text_file(name(i), "x");
+  }
+  for (size_t i = 0; i < kGo; ++i) {
+    write_volume_file(name(kStay + i));
+  }
+  const SeamReset reset;
+  g_hook_calls = 0;
+  Volume::s_reclaim_hook_for_test.store(+[](bool before_unlink, const char*) {
+    if (!before_unlink) {
+      g_hook_calls.fetch_add(1);
+    }
+  });
+  size_t removed = 0;
+  int passes = 0;
+  // About one in two is checked per pass: 200 passes that all miss one of
+  // the eight have a probability below 1e-30.
+  for (; removed < kGo && passes < 200; ++passes) {
+    const int before = g_hook_calls;
+    removed +=
+        reclaim_cache_files(dir.dir().string(), live_set({cache.get()}, true),
+                            ReclaimOptions{})
+            .size();
+    CHECK(g_hook_calls - before == static_cast<int>(kMaxReclaimCandidates));
+  }
+  CHECK(removed == kGo);
 }
 
 TEST_CASE("A file that is being opened is kept (init lock)",
@@ -747,7 +875,13 @@ TEST_CASE("Links and special files are kept", "[reclaim][guard]") {
   }
   SECTION("fifo") { REQUIRE(::mkfifo(t.old_file.c_str(), 0600) == 0); }
   SECTION("directory") { REQUIRE(::mkdir(t.old_file.c_str(), 0700) == 0); }
+  // Kept without so much as a lock: called once a file is open and locked.
+  const SeamReset reset;
+  g_hook_calls = 0;
+  Volume::s_reclaim_hook_for_test.store(
+      +[](bool, const char*) { g_hook_calls.fetch_add(1); });
   CHECK(t.reclaim() == 0);
+  CHECK(g_hook_calls == 0);
   CHECK(exists(t.old_file));
   CHECK(exists(target));
 }
@@ -760,12 +894,17 @@ TEST_CASE("A file of another user than the volume's owner is kept",
   write_volume_file(old_file);
   struct stat st{};
   REQUIRE(::stat(old_file.c_str(), &st) == 0);
-  ReclaimLiveVolume live;
-  live.configured_path = base;
+  write_volume_file(live_name(base), VolumeHeader::kFormatVersionMajor);
+  ReclaimLiveVolume live = live_volume(base, live_name(base));
   live.owner_uid = st.st_uid + 1;
   if (::geteuid() != 0) {
+    const SeamReset reset;
+    g_hook_calls = 0;  // called once a file is open and locked
+    Volume::s_reclaim_hook_for_test.store(
+        +[](bool, const char*) { g_hook_calls.fetch_add(1); });
     CHECK(reclaim_directory(dir.dir().string(), {live}, true, ReclaimOptions{})
               .empty());
+    CHECK(g_hook_calls == 0);
     CHECK(exists(old_file));
   }
   live.owner_uid = st.st_uid;
@@ -837,12 +976,6 @@ TEST_CASE("A worker keeps root's files", "[reclaim][guard][root]") {
   CHECK(WEXITSTATUS(status) == 0);
   CHECK(exists(old_file));
 }
-
-namespace {
-std::string g_hook_dir;
-std::atomic<int> g_hook_calls{0};
-std::atomic<bool> g_locks_held{false};
-}  // namespace
 
 TEST_CASE("A file put at the name after the lock is not removed",
           "[reclaim][guard]") {
@@ -1239,6 +1372,9 @@ TEST_CASE("start() survives another process removing its unheld file",
           "[reclaim][race]") {
   TempCacheDir dir;
   const std::string base = dir.path();
+  // That a start really retries is pinned by the [retry] cases; here the
+  // timing decides, and a run may pass without one.
+  //
   // Even children open and close a cache whose file the odd ones, which do
   // not know about it, remove as an orphan whenever they find it unheld.
   // Neither side runs a fixed number of rounds against the other's speed: the
@@ -1290,6 +1426,20 @@ TEST_CASE("start() survives another process removing its unheld file",
 #else  // _WIN32
 
 namespace {
+
+FileIdentity identity_of(const std::string& path) {
+  HANDLE file =
+      create_file_utf8(path, FILE_READ_ATTRIBUTES,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  REQUIRE(file != INVALID_HANDLE_VALUE);
+  BY_HANDLE_FILE_INFORMATION info{};
+  const BOOL known = GetFileInformationByHandle(file, &info);
+  CloseHandle(file);
+  REQUIRE(known != 0);
+  return {info.dwVolumeSerialNumber,
+          (uint64_t{info.nFileIndexHigh} << 32) | info.nFileIndexLow};
+}
 
 HANDLE open_alone(const std::string& path) {
   return create_file_utf8(path, GENERIC_READ, /*share=*/0, OPEN_EXISTING,
@@ -1373,14 +1523,42 @@ TEST_CASE("Windows: a live file is kept whatever the case of its name",
   std::transform(name.begin(), name.end(), name.begin(), [](char c) {
     return c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c;
   });
+  // Shows that this is the live set's directory, and lends the base name.
+  const auto here = started_cache(base, ReclaimPolicy::kOff, kOtherSize);
+  ReclaimLiveVolume in_use;
+  in_use.configured_path = base;
+  in_use.file_path = here->volume_files().at(0).file_path;
+  in_use.identity = identity_of(in_use.file_path);
   ReclaimLiveVolume live;
   live.configured_path = base;
   live.file_path = dir.path(name);
-  CHECK(reclaim_directory(dir.dir().string(), {live}, true, with_orphans())
+  CHECK(reclaim_directory(dir.dir().string(), {in_use, live}, true,
+                          with_orphans())
             .empty());
   CHECK(exists(file));
   live.file_path = dir.path("elsewhere.dat");
-  CHECK(reclaim_directory(dir.dir().string(), {live}, true, with_orphans())
+  CHECK(reclaim_directory(dir.dir().string(), {in_use, live}, true,
+                          with_orphans())
+            .size() == 1);
+}
+
+TEST_CASE("Windows: nothing is removed where the live file is another one",
+          "[reclaim][guard]") {
+  TempCacheDir dir;
+  const std::string base = dir.path();
+  const std::string file = live_name(base);
+  write_volume_file(file, VolumeHeader::kFormatVersionMajor);
+  write_volume_file(older_name(base));
+  ReclaimLiveVolume live;
+  live.configured_path = base;
+  live.file_path = file;
+  live.identity = identity_of(file);
+  live.identity.second += 1;
+  CHECK(reclaim_directory(dir.dir().string(), {live}, true, ReclaimOptions{})
+            .empty());
+  CHECK(exists(older_name(base)));
+  live.identity.second -= 1;
+  CHECK(reclaim_directory(dir.dir().string(), {live}, true, ReclaimOptions{})
             .size() == 1);
 }
 

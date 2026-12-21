@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <set>
 #include <span>
 #include <system_error>
@@ -1674,7 +1675,7 @@ bool inodes_match(int fd, const std::string& path) {
 // keep-set is built from this kernel {dev,ino}, never from string paths, so a
 // symlinked / relative / ".."-laden alias of a live volume can never be
 // mistaken for a deletable superseded file.
-std::optional<std::pair<dev_t, ino_t>> Volume::backing_identity() const {
+std::optional<FileIdentity> Volume::backing_identity() const {
   if (_fd < 0) {
     return std::nullopt;
   }
@@ -1936,28 +1937,27 @@ void gc_superseded_volumes(const std::vector<Volume*>& live_volumes,
 // uses the volume, so an open that allows no sharing succeeds only when no
 // process has the file open, and keeps every other open out until it closes.
 
-bool reclaim_fs_magic_is_remote(uint64_t f_type) {
+bool reclaim_fs_magic_is_local(uint64_t f_type) {
   switch (f_type) {
-    case 0x6969:      // NFS
-    case 0x517B:      // SMB
-    case 0xFF534D42:  // CIFS
-    case 0xFE534D42:  // SMB2
-    case 0x01021997:  // 9p
-    case 0x65735546:  // FUSE, virtiofs
-    case 0x00C36400:  // Ceph
-    case 0x5346414F:  // AFS (OpenAFS)
-    case 0x6B414653:  // AFS (kernel)
-    case 0x01161970:  // GFS2
-    case 0x7461636F:  // OCFS2
+    case 0xEF53:      // ext2, ext3, ext4
+    case 0x58465342:  // XFS
+    case 0x9123683E:  // Btrfs
+    case 0x2FC12FC1:  // ZFS
+    case 0xF2F52010:  // F2FS
+    case 0xCA451A4E:  // bcachefs
+    case 0x01021994:  // tmpfs
+    case 0x858458F6:  // ramfs
+    case 0x794C7630:  // overlayfs (its writable layer has to be local)
       return true;
     default:
       return false;
   }
 }
 
-bool reclaim_fs_name_is_remote(const std::string& f_fstypename) {
-  return f_fstypename == "nfs" || f_fstypename == "smbfs" ||
-         f_fstypename == "afpfs" || f_fstypename == "webdav";
+bool reclaim_fs_name_is_local(const std::string& f_fstypename) {
+  return f_fstypename == "apfs" || f_fstypename == "hfs" ||
+         f_fstypename == "ufs" || f_fstypename == "zfs" ||
+         f_fstypename == "tmpfs";
 }
 
 bool reclaim_owner_allows(const std::set<uint32_t>& owners, uint32_t file_uid,
@@ -2031,26 +2031,42 @@ std::optional<ReclaimCandidate> classify_reclaim_name(const ReclaimNames& names,
 
 #ifdef _WIN32
 
-// True unless the directory is proven to be on a local drive.
-bool reclaim_directory_is_remote(const std::string& dir) {
-  // Through a handle, so that a link to a share is seen as the share.
-  HANDLE h =
-      create_file_utf8(dir, FILE_READ_ATTRIBUTES,
-                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
-  if (h == INVALID_HANDLE_VALUE) {
-    return true;
+// The directory of a pass.  The handle shares no deletion, so the directory
+// cannot be renamed or replaced while it is open, and `path` is the
+// directory's own, with every link resolved: all work goes through it.
+struct ReclaimDirHandle {
+  HANDLE handle;
+  std::wstring path;  // empty: could not be opened or resolved
+
+  explicit ReclaimDirHandle(const std::string& dir)
+      : handle(create_file_utf8(dir, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS)) {
+    if (handle == INVALID_HANDLE_VALUE) {
+      return;
+    }
+    std::wstring buffer(32768, L'\0');
+    const DWORD n = GetFinalPathNameByHandleW(handle, buffer.data(),
+                                              static_cast<DWORD>(buffer.size()),
+                                              FILE_NAME_NORMALIZED);
+    if (n != 0 && n < buffer.size()) {
+      buffer.resize(n);
+      path = std::move(buffer);
+    }
   }
-  std::wstring path(32768, L'\0');
-  const DWORD n = GetFinalPathNameByHandleW(
-      h, path.data(), static_cast<DWORD>(path.size()), FILE_NAME_NORMALIZED);
-  CloseHandle(h);
-  if (n == 0 || n >= path.size()) {
-    return true;
+  ReclaimDirHandle(const ReclaimDirHandle&) = delete;
+  ReclaimDirHandle& operator=(const ReclaimDirHandle&) = delete;
+  ~ReclaimDirHandle() {
+    if (handle != INVALID_HANDLE_VALUE) {
+      CloseHandle(handle);
+    }
   }
-  path.resize(n);
+};
+
+// True only when `path` (ReclaimDirHandle::path) is on a local drive.
+bool reclaim_directory_is_local(std::wstring path) {
   if (path.rfind(L"\\\\?\\UNC\\", 0) == 0) {
-    return true;
+    return false;
   }
   if (path.rfind(L"\\\\?\\", 0) == 0) {
     path.erase(0, 4);
@@ -2058,11 +2074,36 @@ bool reclaim_directory_is_remote(const std::string& dir) {
   std::wstring root(path.size() + 2, L'\0');
   if (GetVolumePathNameW(path.c_str(), root.data(),
                          static_cast<DWORD>(root.size())) == 0) {
-    return true;
+    return false;
   }
   const UINT type = GetDriveTypeW(root.c_str());
-  return type == DRIVE_REMOTE || type == DRIVE_UNKNOWN ||
-         type == DRIVE_NO_ROOT_DIR;
+  return type == DRIVE_FIXED || type == DRIVE_REMOVABLE ||
+         type == DRIVE_RAMDISK;
+}
+
+std::optional<FileIdentity> identity_of_handle(HANDLE file) {
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (GetFileInformationByHandle(file, &info) == 0) {
+    return std::nullopt;
+  }
+  return FileIdentity{
+      info.dwVolumeSerialNumber,
+      (uint64_t{info.nFileIndexHigh} << 32) | info.nFileIndexLow};
+}
+
+// The identity of the file at `path`; a link is not followed.
+std::optional<FileIdentity> identity_at(const std::string& path) {
+  // Attributes only: allowed whatever the holders of the file share.
+  HANDLE h =
+      create_file_utf8(path, FILE_READ_ATTRIBUTES,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT);
+  if (h == INVALID_HANDLE_VALUE) {
+    return std::nullopt;
+  }
+  const auto identity = identity_of_handle(h);
+  CloseHandle(h);
+  return identity;
 }
 
 // The Windows owner rule: the file belongs to this process's user; or, when
@@ -2110,6 +2151,16 @@ bool reclaim_owner_allows_handle(HANDLE file, bool valid_header) {
   return allowed;
 }
 
+// A plain file with one link, of an allowed owner.
+bool reclaim_acceptable_handle(HANDLE file, bool valid_header,
+                               BY_HANDLE_FILE_INFORMATION& info) {
+  return GetFileInformationByHandle(file, &info) != 0 &&
+         (info.dwFileAttributes &
+          (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0 &&
+         info.nNumberOfLinks == 1 &&
+         reclaim_owner_allows_handle(file, valid_header);
+}
+
 // Marks the file for deletion through its only handle.  With POSIX semantics
 // the name is free once the handle closes; older systems and other
 // filesystems get the classic disposition.
@@ -2143,6 +2194,22 @@ std::optional<uint64_t> reclaim_file(const std::string& path,
   if (floor.count() > 0) {
     return std::nullopt;  // the write time does not follow mapped writes
   }
+  BY_HANDLE_FILE_INFORMATION info{};
+  // First through a handle that keeps nobody out: a file that may not go in
+  // any case is not opened exclusively, not even for a moment.
+  HANDLE look =
+      create_file_utf8(path, FILE_READ_ATTRIBUTES | READ_CONTROL,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT);
+  if (look == INVALID_HANDLE_VALUE) {
+    return std::nullopt;
+  }
+  const bool may_go =
+      reclaim_acceptable_handle(look, /*valid_header=*/true, info);
+  CloseHandle(look);
+  if (!may_go) {
+    return std::nullopt;
+  }
   // No sharing: fails with ERROR_SHARING_VIOLATION while any process has the
   // file open.
   HANDLE h = create_file_utf8(path, GENERIC_READ | DELETE, /*share=*/0,
@@ -2151,23 +2218,17 @@ std::optional<uint64_t> reclaim_file(const std::string& path,
     return std::nullopt;
   }
   std::optional<uint64_t> removed;
-  BY_HANDLE_FILE_INFORMATION info{};
-  if (GetFileInformationByHandle(h, &info) != 0 &&
-      (info.dwFileAttributes &
-       (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0 &&
-      info.nNumberOfLinks == 1) {
+  std::byte buf[VolumeHeader::kSize];
+  DWORD n = 0;
+  const bool valid_header =
+      ReadFile(h, buf, static_cast<DWORD>(sizeof(buf)), &n, nullptr) != 0 &&
+      n == sizeof(buf) && VolumeHeader::deserialize(buf).is_valid();
+  if (reclaim_acceptable_handle(h, valid_header, info)) {
     const uint64_t size =
         (uint64_t{info.nFileSizeHigh} << 32) | info.nFileSizeLow;
-    std::byte buf[VolumeHeader::kSize];
-    DWORD n = 0;
-    const bool valid_header =
-        ReadFile(h, buf, static_cast<DWORD>(sizeof(buf)), &n, nullptr) != 0 &&
-        n == sizeof(buf) && VolumeHeader::deserialize(buf).is_valid();
     const bool empty_legacy =
         candidate.cls == ReclaimClass::kLegacy && size == 0;
-    if ((valid_header || empty_legacy) &&
-        reclaim_owner_allows_handle(h, valid_header) &&
-        reclaim_delete_handle(h)) {
+    if ((valid_header || empty_legacy) && reclaim_delete_handle(h)) {
       removed = size;
     }
   }
@@ -2177,23 +2238,23 @@ std::optional<uint64_t> reclaim_file(const std::string& path,
 
 #else  // POSIX
 
-// True unless the directory's filesystem is known and local.
-bool reclaim_directory_is_remote(int dir_fd) {
+// True only when the directory's filesystem is known to be local.
+bool reclaim_directory_is_local(int dir_fd) {
 #ifdef CYCLONE_TEST_SEAMS
   if (const uint64_t magic = Volume::s_reclaim_fs_magic_for_test.load();
       magic != 0) {
-    return reclaim_fs_magic_is_remote(magic);
+    return reclaim_fs_magic_is_local(magic);
   }
 #endif
   struct statfs fs{};
   if (::fstatfs(dir_fd, &fs) != 0) {
-    return true;
+    return false;
   }
 #if defined(__linux__)
-  // Through 32 bits: f_type is signed, and CIFS has the top bit set.
-  return reclaim_fs_magic_is_remote(static_cast<uint32_t>(fs.f_type));
+  // Through 32 bits: f_type is signed, and some values have the top bit set.
+  return reclaim_fs_magic_is_local(static_cast<uint32_t>(fs.f_type));
 #else
-  return reclaim_fs_name_is_remote(fs.f_fstypename);
+  return reclaim_fs_name_is_local(fs.f_fstypename);
 #endif
 }
 
@@ -2232,15 +2293,24 @@ void reclaim_seam([[maybe_unused]] bool before_unlink,
 
 // Proves that the candidate may go and removes it; its size, or nullopt for a
 // skip.  The order of the steps is part of the safety argument.
-std::optional<uint64_t> reclaim_file(
-    int dir_fd, const ReclaimCandidate& candidate,
-    const std::set<std::pair<dev_t, ino_t>>& keep, std::chrono::seconds floor) {
+std::optional<uint64_t> reclaim_file(int dir_fd,
+                                     const ReclaimCandidate& candidate,
+                                     const std::set<FileIdentity>& keep,
+                                     std::chrono::seconds floor) {
   const char* const name = candidate.name.c_str();
+  // A plain file with one link, of an allowed owner.
+  const auto acceptable = [&](const struct stat& st, bool valid_header) {
+    return S_ISREG(st.st_mode) && st.st_nlink == 1 &&
+           reclaim_owner_allows(*candidate.owners, st.st_uid, ::geteuid(),
+                                valid_header);
+  };
 
-  // Not a file of the live set.
+  // Not a file of the live set, and one that may go as far as can be told
+  // without opening it (hence a header that is taken to be valid).
   struct stat named{};
   if (::fstatat(dir_fd, name, &named, AT_SYMLINK_NOFOLLOW) != 0 ||
-      keep.find({named.st_dev, named.st_ino}) != keep.end()) {
+      keep.find({named.st_dev, named.st_ino}) != keep.end() ||
+      !acceptable(named, /*valid_header=*/true)) {
     return std::nullopt;
   }
 
@@ -2248,6 +2318,12 @@ std::optional<uint64_t> reclaim_file(
   ReclaimFd file(::openat(
       dir_fd, name, O_RDWR | CYCLONE_NOINHERIT | CYCLONE_VOLUME_OPEN_GUARD));
   if (file.fd < 0) {
+    return std::nullopt;
+  }
+  // The file that was just checked: a lock is never taken on another one.
+  struct stat st{};
+  if (::fstat(file.fd, &st) != 0 || st.st_dev != named.st_dev ||
+      st.st_ino != named.st_ino || !acceptable(st, /*valid_header=*/true)) {
     return std::nullopt;
   }
 
@@ -2266,18 +2342,17 @@ std::optional<uint64_t> reclaim_file(
   file.lifetime_locked = true;
   reclaim_seam(/*before_unlink=*/false, candidate.name);
 
-  // A plain file with one link, of an allowed owner, old enough.  From the
-  // locked descriptor, never from the name.
-  struct stat st{};
-  if (::fstat(file.fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1) {
+  // Again, now that it is locked and with its header: a plain file with one
+  // link, of an allowed owner, old enough.  From the locked descriptor, never
+  // from the name.
+  if (::fstat(file.fd, &st) != 0) {
     return std::nullopt;
   }
   std::byte buf[VolumeHeader::kSize];
   const bool valid_header = ::pread(file.fd, buf, sizeof(buf), 0) ==
                                 static_cast<ssize_t>(sizeof(buf)) &&
                             VolumeHeader::deserialize(buf).is_valid();
-  if (!reclaim_owner_allows(*candidate.owners, st.st_uid, ::geteuid(),
-                            valid_header)) {
+  if (!acceptable(st, valid_header)) {
     return std::nullopt;
   }
   // In whole seconds: a huge floor must not overflow into an elapsed one.
@@ -2319,11 +2394,19 @@ std::vector<ReclaimedFile> reclaim_directory(
   try {
     const fs::path dir_path = utf8_to_path(dir);
 #ifdef _WIN32
-    const bool remote = reclaim_directory_is_remote(dir);
+    const ReclaimDirHandle dir_handle(dir);
+    if (dir_handle.path.empty()) {
+      return removed;
+    }
+    const fs::path work_path(dir_handle.path);
+    const bool local = reclaim_directory_is_local(dir_handle.path);
     const uint32_t self = 0;  // users are compared by SID, on the handle
     const auto in_dir = [&](const fs::path& parent) {
       std::error_code ec;
       return fs::equivalent(parent, dir_path, ec) && !ec;
+    };
+    const auto identity_in_dir = [&](const fs::path& name) {
+      return identity_at(path_to_utf8(work_path / name));
     };
 #else
     // Everything below goes through this descriptor, so the directory whose
@@ -2334,15 +2417,23 @@ std::vector<ReclaimedFile> reclaim_directory(
     if (dir_fd.fd < 0 || ::fstat(dir_fd.fd, &dir_st) != 0) {
       return removed;
     }
-    const bool remote = reclaim_directory_is_remote(dir_fd.fd);
+    const bool local = reclaim_directory_is_local(dir_fd.fd);
     const uint32_t self = ::geteuid();
     const auto in_dir = [&](const fs::path& parent) {
       struct stat st{};
       return ::stat(parent.c_str(), &st) == 0 && st.st_dev == dir_st.st_dev &&
              st.st_ino == dir_st.st_ino;
     };
+    const auto identity_in_dir =
+        [&](const fs::path& name) -> std::optional<FileIdentity> {
+      struct stat st{};
+      if (::fstatat(dir_fd.fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        return std::nullopt;
+      }
+      return FileIdentity{st.st_dev, st.st_ino};
+    };
 #endif
-    if (remote) {
+    if (!local) {
       std::fprintf(stderr,
                    "cyclone: not removing old cache files in %s: the directory "
                    "is not on a local filesystem\n",
@@ -2363,8 +2454,13 @@ std::vector<ReclaimedFile> reclaim_directory(
     };
     std::set<std::wstring, NameLess> keep;
 #else
-    std::set<std::pair<dev_t, ino_t>> keep;
+    std::set<FileIdentity> keep;
 #endif
+    // A live volume shows that this is its cache's directory, and not another
+    // one that took the place at the path since the volume was opened: the
+    // volume's file name in it is the file the volume has open.
+    bool expected_here = false;
+    bool proven = false;
     for (const ReclaimLiveVolume& volume : live) {
 #ifndef _WIN32
       keep.insert(volume.identity);
@@ -2376,12 +2472,27 @@ std::vector<ReclaimedFile> reclaim_directory(
       if (!in_dir(parent)) {
         continue;
       }
+      expected_here = true;
+      const fs::path file_name = utf8_to_path(volume.file_path).filename();
 #ifdef _WIN32
-      keep.insert(utf8_to_path(volume.file_path).filename().wstring());
+      keep.insert(file_name.wstring());
 #endif
+      if (identity_in_dir(file_name) != volume.identity) {
+        continue;  // lends no names either
+      }
+      proven = true;
       names.add(path_to_utf8(configured.filename()), volume.tier,
                 volume.owner_uid.value_or(self));
     }
+    if (expected_here && !proven) {
+      std::fprintf(stderr,
+                   "cyclone: not removing old cache files in %s: the cache "
+                   "files in use are not in it\n",
+                   dir.c_str());
+      return removed;
+    }
+    // Without a live volume configured here there is nothing to compare with:
+    // the caller vouches for the directory by naming the base names.
     for (const std::string& name : options.extra_base_stems) {
       names.add(name, Tier::kDefault, self);
     }
@@ -2401,16 +2512,32 @@ std::vector<ReclaimedFile> reclaim_directory(
                                                   ? std::chrono::seconds(0)
                                                   : options.incomplete_floor;
 
+    // At most kMaxReclaimCandidates of them, so that a directory full of
+    // files that match but cannot be removed does not hold up the caller.  Of
+    // more, a uniform random choice (reservoir sampling): a pass keeps no
+    // record for the next one, and this way every file has its chance in each.
     std::vector<ReclaimCandidate> candidates;
+    uint64_t found = 0;
+    std::minstd_rand rng(std::random_device{}());
     const auto consider = [&](const std::string& name) {
       auto candidate = classify_reclaim_name(names, name);
-      if (candidate && (candidate->cls != ReclaimClass::kOrphan || orphans)) {
+      if (!candidate || (candidate->cls == ReclaimClass::kOrphan && !orphans)) {
+        return;
+      }
+      ++found;
+      if (candidates.size() < kMaxReclaimCandidates) {
         candidates.push_back(std::move(*candidate));
+        return;
+      }
+      const uint64_t at =
+          std::uniform_int_distribution<uint64_t>(0, found - 1)(rng);
+      if (at < candidates.size()) {
+        candidates[static_cast<size_t>(at)] = std::move(*candidate);
       }
     };
 #ifdef _WIN32
     std::error_code ec;
-    for (fs::directory_iterator it(dir_path, ec), end; !ec && it != end;
+    for (fs::directory_iterator it(work_path, ec), end; !ec && it != end;
          it.increment(ec)) {
       const fs::path name = it->path().filename();
       if (keep.find(name.wstring()) == keep.end()) {
@@ -2437,6 +2564,14 @@ std::vector<ReclaimedFile> reclaim_directory(
     }
 #endif
 
+    if (found > candidates.size()) {
+      std::fprintf(stderr,
+                   "cyclone: checking %llu of %llu old cache files in %s; the "
+                   "others are left for a later pass\n",
+                   static_cast<unsigned long long>(candidates.size()),
+                   static_cast<unsigned long long>(found), dir.c_str());
+    }
+
     for (const ReclaimCandidate& candidate : candidates) {
       // Allocate the report first: nothing may throw once the file is gone.
       ReclaimedFile report{
@@ -2447,7 +2582,9 @@ std::vector<ReclaimedFile> reclaim_directory(
                                              ? orphan_floor
                                              : std::chrono::seconds(0);
 #ifdef _WIN32
-      const auto bytes = reclaim_file(report.path, candidate, floor);
+      const auto bytes =
+          reclaim_file(path_to_utf8(work_path / utf8_to_path(candidate.name)),
+                       candidate, floor);
 #else
       const auto bytes = reclaim_file(dir_fd.fd, candidate, keep, floor);
 #endif
@@ -2461,6 +2598,15 @@ std::vector<ReclaimedFile> reclaim_directory(
   }
   return removed;
 }
+
+#ifdef _WIN32
+std::optional<FileIdentity> Volume::backing_identity() const {
+  if (_fd < 0) {
+    return std::nullopt;
+  }
+  return identity_of_handle(reinterpret_cast<HANDLE>(_get_osfhandle(_fd)));
+}
+#endif
 
 // VolumeHeader implementation — sizeof(VolumeHeader) == kSize (64 bytes),
 // verified by static_assert in volume.hpp, so single-memcpy is safe.

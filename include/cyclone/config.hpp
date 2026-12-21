@@ -570,7 +570,7 @@ struct CacheConfig {
   // exclusively by this cache path.
   //
   // DEPRECATED in favour of reclaim_policy, which also removes the legacy
-  // un-fingerprinted file, runs on Windows and refuses network filesystems.
+  // un-fingerprinted file, runs on Windows and works on local filesystems only.
   // Kept with exactly its old behaviour; setting both is
   // CacheError::InvalidConfiguration at start().
   bool gc_superseded_on_start = false;
@@ -584,8 +584,8 @@ struct CacheConfig {
   // (VolumeConfig::owner, else this process's user; a root process also
   // removes a root-owned file with a valid volume header), and it starts
   // with a volume header (or, for the legacy name, is empty).  Directories
-  // on network or shared filesystems are skipped.  Failures are silent
-  // skips; start() never fails because of reclaim.  One line per removed
+  // on a filesystem that is not known to be local are skipped.  Failures are
+  // silent skips; start() never fails because of reclaim.  One line per removed
   // file goes to stderr; CacheStats::reclaimed_bytes counts the bytes.
   //
   // Enable it only for a directory used by this cache alone (or by caches

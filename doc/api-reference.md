@@ -940,9 +940,14 @@ of a volume of the live set in that directory (or of an entry in
 `ReclaimOptions::extra_base_stems`). It is then removed only if all of this
 holds, and silently kept otherwise:
 
-- The directory is on a local filesystem. On network and shared filesystems
-  (NFS, SMB, 9p, FUSE, Ceph, AFS, GFS2, OCFS2, a remote Windows drive) locks do
-  not show a holder on another machine, so nothing is removed there.
+- The directory is on a filesystem known to be local: ext2/3/4, XFS, Btrfs,
+  ZFS, F2FS, bcachefs, tmpfs, ramfs or overlayfs on Linux; APFS, HFS+, UFS, ZFS
+  or tmpfs on macOS and BSD; a fixed, removable or RAM drive on Windows. On
+  others, locks may not show a holder on another machine, so nothing is removed
+  there and one line on stderr says so.
+- The directory is the one the live set uses: the file of a live volume
+  configured there is in it. Without such a volume there is nothing to compare
+  with; the caller vouches for the directory with `extra_base_stems`.
 - No process has the file open or is opening it. The check stays in force
   until the file is gone.
 - It is a plain file with a single link, owned by the volume's owner
@@ -964,6 +969,8 @@ Things to know:
   newer version's files as well.
 - **An overlapping restart keeps the old file.** While old worker processes
   still serve from it, it is held; the next start after they exit removes it.
+- **One pass checks at most 1024 files** per directory. Of more, it checks a
+  random choice and prints one line; later passes get to the others.
 - A failure to remove a file never fails `start()`. `start()` prints one line
   per removed file on stderr; `reclaim_cache_files()` returns the list.
   `CacheStats::reclaimed_bytes` has the total.

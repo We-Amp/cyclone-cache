@@ -564,8 +564,8 @@ CycloneError cyclone_cache_stats(CycloneCacheHandle *cache,
  * old ones; nothing is removed unless one of them is called.  Which files,
  * and what is checked before each removal, is documented in
  * cyclone/reclaim.hpp.  In short: only names the cache itself generates (and
- * its legacy file name), never a file any process has open, never on a
- * network filesystem.
+ * its legacy file name), never a file any process has open, only on a
+ * filesystem known to be local.
  */
 
 typedef uint8_t CycloneReclaimPolicy;

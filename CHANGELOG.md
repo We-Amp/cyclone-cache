@@ -494,7 +494,10 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (new header `cyclone/reclaim.hpp`) does the same for one directory and, on
   request, removes files of the current format that no cache uses any more.
   Works on Linux, macOS and Windows. A file is removed only when no process
-  has it open, and never on a network or shared filesystem. C API:
+  has it open, only in the directory the cache's own files are in, and only on
+  a filesystem known to be local (for example ext4, XFS, Btrfs, ZFS, tmpfs,
+  overlayfs, APFS, NTFS); on any other, nothing is removed. One pass checks at
+  most 1024 files per directory. C API:
   `cyclone_cache_set_reclaim_policy()` and `cyclone_reclaim_cache_files()`.
   - Turn it on only where the directory belongs to this cache. Two servers
     sharing one directory with different sizes or versions remove each other's

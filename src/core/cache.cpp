@@ -376,13 +376,11 @@ struct Cache::Impl {
       if (volume.config().owner) {
         entry.owner_uid = volume.config().owner->uid;
       }
-#ifndef _WIN32
       const auto identity = volume.backing_identity();
       if (!identity) {
         return std::nullopt;
       }
       entry.identity = *identity;
-#endif
       live.push_back(std::move(entry));
     }
     return live;
