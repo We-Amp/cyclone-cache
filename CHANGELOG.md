@@ -36,7 +36,9 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `InvalidConfiguration` (C API: `CYCLONE_INVALID_ARGUMENT`) and prints the
   reason. Before, an eviction-mode or layout mismatch reset the file when no
   other process held it, and was refused with `ResetRefusedLivePeer`
-  otherwise. Opens with a size are unchanged.
+  otherwise. An open with a size now checks the recorded process mode too: on
+  a mismatch it is refused with `ResetRefusedLivePeer` while another process
+  holds the file, and resets the file otherwise.
 - **A cache with more than one default volume used only part of each
   volume.** Keys were routed to a volume and to a stripe inside it by the
   same hash bits, so each volume reached only 1/gcd(volumes, stripes) of its

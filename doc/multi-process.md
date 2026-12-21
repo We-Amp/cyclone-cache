@@ -769,7 +769,10 @@ the new binary with `wrap_retention = false` (C API:
 **The process mode must match too.** Whether multi-process mode is on is part
 of the file name for an open with a size, so the two modes use separate files.
 An open without a size takes the newest file of the format, whichever mode
-created it, and `VolumeHeader::mmap_directory` records that mode.
+created it, and `VolumeHeader::mmap_directory` records that mode. An open with
+a size checks it as well: if the recorded mode is not its own, it is refused
+(`ResetRefusedLivePeer`) while another process holds the file, and resets the
+file otherwise.
 
 **An open without a size never resets a valid volume.** It attaches to a file
 that another process owns and sized, so a mismatch means that its own settings
@@ -782,15 +785,15 @@ file; a file without a valid header, or shorter than its header says, is
 refused with `Corrupted` and left as it is. Only a volume of another format
 version is still reset by such an open, through the live-peer gate.
 
+After an upgrade or a resize, such an opener can start before the owner and
+find only the old file. If it is refused then, start it again once the owner is
+running, as when the owner has not created the volume yet.
+
 **An open waits a limited time for other openers.** Processes open a volume one
 after the other, and the first one initializes it. A process waits up to two
 minutes per volume for the others, far longer than initializing a very large
 volume takes. After that `start()` fails with `Timeout` and prints the reason
 on stderr; it never uses the volume without its turn. Starting again is safe.
-
-After an upgrade or a resize, such an opener can start before the owner and
-find only the old file. If it is refused then, start it again once the owner is
-running, as when the owner has not created the volume yet.
 
 The guarantee is bounded: holds longer than
 `CacheConfig::lease_wrap_ceiling` (default 60s) are not protected — a
