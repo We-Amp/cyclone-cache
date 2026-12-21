@@ -30,15 +30,24 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   another process owns.** Such an open takes the newest cache file, but the
   process mode the file was created in was not checked: an opener without
   multi-process mode overwrote the entries of a multi-process cache, and the
-  reverse was possible too. An open without a size now never resets a valid
-  volume. If the file's process mode, eviction mode (`wrap_retention`) or
-  stripe layout is not the opener's, `start()` fails with
-  `InvalidConfiguration` (C API: `CYCLONE_INVALID_ARGUMENT`) and prints the
-  reason. Before, an eviction-mode or layout mismatch reset the file when no
+  reverse was possible too. If the file's process mode, eviction mode
+  (`wrap_retention`) or stripe layout is not the opener's, an open without a
+  size now leaves the volume as it is, whether or not another process holds
+  it: `start()` fails with `InvalidConfiguration` (C API:
+  `CYCLONE_INVALID_ARGUMENT`) and prints the reason. Before, an eviction-mode or layout mismatch reset the file when no
   other process held it, and was refused with `ResetRefusedLivePeer`
   otherwise. An open with a size now checks the recorded process mode too: on
   a mismatch it is refused with `ResetRefusedLivePeer` while another process
   holds the file, and resets the file otherwise.
+- **A process that opened a cache without a size could overwrite part of the
+  entries of the cache's owner when only their stripe sizes differed.** Two
+  stripe sizes can give the same number of stripes, and only the number was
+  compared. A volume now records its complete layout, and an open without a
+  size works with exactly that layout or fails with `InvalidConfiguration`,
+  in both process modes. To attach, give the opener the owner's
+  `stripe_size`. A cache file written by a development build that did not
+  record the layout yet is refused as well, until it is removed; opens with
+  a size still use it.
 - **A cache with more than one default volume used only part of each
   volume.** Keys were routed to a volume and to a stripe inside it by the
   same hash bits, so each volume reached only 1/gcd(volumes, stripes) of its

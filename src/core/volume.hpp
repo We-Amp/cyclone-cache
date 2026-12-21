@@ -208,7 +208,14 @@ struct VolumeHeader {
   // process never run on one ring (the mode is NOT in the filename: explicit
   // paths and the unsized resolver bypass it).
   uint16_t retain_chunks = 0;
-  uint8_t reserved[22] = {};  // Future use, zero-filled
+  uint8_t reserved1[6] = {};  // pad so layout_fingerprint is 8-byte aligned
+  // layout_fingerprint() of the volume's creator: everything that decides
+  // where an entry goes.  0 = not recorded.  Authoritative: an open without a
+  // configured size whose own layout is not this one is refused; one with a
+  // size resets through the live-peer gate (multi-process).  Kept here as well
+  // as in the file name, because a file can be renamed and a name configured.
+  uint64_t layout_fingerprint = 0;
+  uint8_t reserved[8] = {};  // Future use, zero-filled
 
   [[nodiscard]] bool is_valid() const { return magic == kMagic; }
   [[nodiscard]] bool is_compatible() const {
@@ -225,6 +232,8 @@ static_assert(sizeof(VolumeHeader) == VolumeHeader::kSize,
               "VolumeHeader size must match kSize exactly");
 static_assert(offsetof(VolumeHeader, retain_chunks) == 40,
               "retain_chunks is on-disk format (first reserved bytes)");
+static_assert(offsetof(VolumeHeader, layout_fingerprint) == 48,
+              "layout_fingerprint is on-disk format");
 static_assert(
     std::is_trivially_copyable_v<VolumeHeader>,
     "VolumeHeader must be trivially copyable for memcpy serialization");

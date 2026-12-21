@@ -1557,45 +1557,11 @@ std::string resolve_unsized_cache_path(const std::string& path) {
   return best.empty() ? path : best;
 }
 
-std::string fingerprint_cache_path(const std::string& path, size_t size,
-                                   size_t stripe_size, bool mmap_directory,
-                                   Tier tier) {
-  namespace fs = std::filesystem;
-  const fs::path p = utf8_to_path(path);
-  const std::string stem = path_to_utf8(p.stem());
-  const std::string ext = path_to_utf8(p.extension());
+namespace {
 
-  // Unsized mode: a size below the header floor (notably the documented
-  // size == 0 "resolve from the file at open()" mode, see Cache::add_volume)
-  // has no derivable geometry -- compute_stripe_geometry's `size - kSize`
-  // would underflow and hash garbage that even differs by word size.
-  // Resolve to the file a sized current-major peer would be using (see
-  // resolve_unsized_cache_path), falling back to the raw legacy path.
-  if (size < VolumeHeader::kSize) {
-    return resolve_unsized_cache_path(path);
-  }
-
-  // Idempotency: never re-fingerprint an already-fingerprinted path.
-  //
-  // Known limitation (inherent to the no-<regex> tail parse): a contrived
-  // operator-supplied filename whose stem literally ends in
-  // "-<digits>-<16 lowercase hex>" is mistaken for one of our fingerprints and
-  // returned unchanged, so that one hand-named cache does not gain the
-  // fingerprint's cross-format isolation.  It never collides with a genuinely
-  // fingerprinted sibling (whose hash is a 64-bit function of the real
-  // geometry), and same-named peers normally carry the same layout the
-  // operator gave them.  The residual exposure: same-named MP peers whose
-  // configs derive DIFFERENT layouts fall back to the open_locked geometry
-  // gate, whose backstop compares stripe_count only (the raw-size clause is
-  // dropped there) -- a same-count/different-stripe-size change under such a
-  // contrived name is not caught.  Acceptable versus parsing the full grammar
-  // here; operators must not hand-name cache files in the fingerprint shape.
-  if (stem_is_fingerprinted(stem)) {
-    return path;
-  }
-
-  const StripeGeometry g = compute_stripe_geometry(size, stripe_size, tier);
-
+// What the file name and VolumeHeader::layout_fingerprint carry: a hash over
+// everything that decides where the entries of a volume are.
+uint64_t layout_fingerprint(const StripeGeometry& g, bool mmap_directory) {
   // geohash = FNV-1a 64-bit over a CANONICAL, fixed-width, LITTLE-ENDIAN byte
   // serialization, emitted via EXPLICIT byte extraction (never memcpy a struct,
   // never hash a raw size_t) so the value is stable across compiler, word size
@@ -1628,6 +1594,48 @@ std::string fingerprint_cache_path(const std::string& path, size_t size,
   // 7. Directory buckets per stripe (format 10): peers whose binaries size
   // the directory differently never share a file.
   mix_u64_le(static_cast<uint64_t>(g.directory_buckets));
+  return h;
+}
+
+}  // namespace
+
+std::string fingerprint_cache_path(const std::string& path, size_t size,
+                                   size_t stripe_size, bool mmap_directory,
+                                   Tier tier) {
+  namespace fs = std::filesystem;
+  const fs::path p = utf8_to_path(path);
+  const std::string stem = path_to_utf8(p.stem());
+  const std::string ext = path_to_utf8(p.extension());
+
+  // Unsized mode: a size below the header floor (notably the documented
+  // size == 0 "resolve from the file at open()" mode, see Cache::add_volume)
+  // has no derivable geometry -- compute_stripe_geometry's `size - kSize`
+  // would underflow and hash garbage that even differs by word size.
+  // Resolve to the file a sized current-major peer would be using (see
+  // resolve_unsized_cache_path), falling back to the raw legacy path.
+  if (size < VolumeHeader::kSize) {
+    return resolve_unsized_cache_path(path);
+  }
+
+  // Idempotency: never re-fingerprint an already-fingerprinted path.
+  //
+  // Known limitation (inherent to the no-<regex> tail parse): a contrived
+  // operator-supplied filename whose stem literally ends in
+  // "-<digits>-<16 lowercase hex>" is mistaken for one of our fingerprints and
+  // returned unchanged, so that one hand-named cache does not gain the
+  // fingerprint's cross-format isolation.  It never collides with a genuinely
+  // fingerprinted sibling (whose hash is a 64-bit function of the real
+  // geometry), and same-named peers normally carry the same layout the
+  // operator gave them.  Same-named MP peers whose configs derive DIFFERENT
+  // layouts are told apart by the header (VolumeHeader::layout_fingerprint) in
+  // open_locked's geometry gate.
+  if (stem_is_fingerprinted(stem)) {
+    return path;
+  }
+
+  const StripeGeometry g = compute_stripe_geometry(size, stripe_size, tier);
+
+  const uint64_t h = layout_fingerprint(g, mmap_directory);
 
   // Render the full u64 as 16 lowercase hex chars, most-significant nibble
   // first.
@@ -3005,10 +3013,16 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
       // read at the wrong offset.
       // The persisted directory_buckets is authoritative the same way (v10):
       // the bucket count sets every stripe's directory span and data offset.
+      // The recorded fingerprint covers these and the stripe size, which can
+      // differ at the same count.
+      const uint64_t derived_layout =
+          layout_fingerprint(derived, _mp_config.enabled);
       const bool geometry_mismatch =
           _mp_config.enabled &&
           ((header.stripe_count != 0 && header.stripe_count != derived_count) ||
-           header.directory_buckets != derived.directory_buckets);
+           header.directory_buckets != derived.directory_buckets ||
+           (header.layout_fingerprint != 0 &&
+            header.layout_fingerprint != derived_layout));
       // A stripe directory of ANOTHER MmapDirectory version (valid magic,
       // wrong version) belongs to a binary whose reader protocol differs
       // from ours (v1 counts borrows in the retired header slot and never
@@ -3038,13 +3052,12 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
           (header.mmap_directory != 0) != _mp_config.enabled;
       // An unsized opener never resets a valid volume of this format, whether
       // or not a peer is live.  It did not choose the file (the resolver
-      // did) and has no layout of its own, so a mismatch means its settings
-      // are wrong, not the volume: a reset would empty the cache of an owner
-      // that is only restarting, and keep that owner out while this opener
-      // runs.  A single-process volume may differ in the chunk COUNT alone
-      // (an explicit stripe_size the opener does not know); that is not
-      // another mode and has no persistent entries to lose, so it still
-      // takes the gate below.
+      // did), so a mismatch means its settings are wrong, not the volume: a
+      // reset would empty the cache of an owner that is only restarting, and
+      // keep that owner out while this opener runs.  Nor does it attach with
+      // another layout than the volume's, in either process mode: it would
+      // place its entries and directories over the owner's.  So its layout
+      // has to be the recorded one, and a volume that records none is refused.
       if (unsized && header.is_compatible()) {
         const char* wrong = nullptr;
         if (process_mode_mismatch) {
@@ -3059,7 +3072,11 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
                         "has it off"
                       : "it was created with wrap_retention off and this "
                         "cache has it on";
-        } else if (geometry_mismatch || directory_version_mismatch) {
+        } else if (header.layout_fingerprint == 0) {
+          wrong = "it does not record its layout";
+        } else if (header.layout_fingerprint != derived_layout ||
+                   geometry_mismatch || directory_version_mismatch ||
+                   mode_mismatch) {
           wrong =
               "its layout is not the one this cache derives; use the "
               "stripe_size and the library version of the process that "
@@ -3590,6 +3607,7 @@ std::expected<void, CacheError> Volume::reset() {
   header.mmap_directory = _mp_config.enabled ? 1 : 0;
   header.stripe_count = geom.num_stripes;
   header.retain_chunks = expected_retain_chunks();
+  header.layout_fingerprint = layout_fingerprint(geom, _mp_config.enabled);
 
   auto write_result = write_header(header);
   if (!write_result) {

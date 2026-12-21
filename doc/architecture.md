@@ -125,7 +125,9 @@ Why many small stripes matter (the comment above `kMinStripeSize`, `volume.hpp`)
 block *all* writes. Stripe offsets are 8-byte aligned — misaligned `seq_cst`
 atomics in an mmap directory SIGBUS on arm64 — enforced by page-flooring.
 
-The volume header persists the authoritative `stripe_count` (`VolumeHeader::stripe_count`,
+The volume header persists a fingerprint of the complete layout
+(`VolumeHeader::layout_fingerprint`, the hash that is also in the file name) and
+the authoritative `stripe_count` (`VolumeHeader::stripe_count`,
 a field introduced in format v5), so a volume always re-opens with the geometry
 it was created with.
 

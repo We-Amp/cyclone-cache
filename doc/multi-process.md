@@ -774,15 +774,22 @@ a size checks it as well: if the recorded mode is not its own, it is refused
 (`ResetRefusedLivePeer`) while another process holds the file, and resets the
 file otherwise.
 
-**An open without a size never resets a valid volume.** It attaches to a file
-that another process owns and sized, so a mismatch means that its own settings
-are wrong. If the process mode, the eviction mode or the stripe layout is not
-the file's, `start()` fails with `InvalidConfiguration` and prints the reason
+**An open without a size never resets a valid volume of this format.** It
+attaches to a file that another process owns and sized, so a mismatch means
+that its own settings are wrong. If the process mode, the eviction mode or the
+stripe layout is not the file's, `start()` fails with `InvalidConfiguration` and prints the reason
 on stderr, whether or not another process holds the file and whatever
 `auto_reset_on_incompatible` says. The owner finds its entries intact when it
 restarts. The size comes from the volume's header, not from the length of the
 file; a file without a valid header, or shorter than its header says, is
-refused with `Corrupted` and left as it is. Only a volume of another format
+refused with `Corrupted` and left as it is.
+
+The layout has to be exactly the owner's: the header records a fingerprint of
+it (`VolumeHeader::layout_fingerprint`: the stripe count and sizes, the
+directory buckets, the process mode and the directory version). An opener
+without a size takes the volume size from the file but not the stripe size, so
+give it the `stripe_size` of a volume that was created with an explicit one.
+The check does not depend on the file's name. Only a volume of another format
 version is still reset by such an open, through the live-peer gate.
 
 After an upgrade or a resize, such an opener can start before the owner and

@@ -859,9 +859,10 @@ struct CacheConfig {
 struct VolumeConfig {
   std::string path;
   // 0 = attach to an existing volume and take the size from it.  Such an open
-  // never creates a volume and never resets a valid one: if the process mode,
-  // the eviction mode or the layout of the file is not this cache's, start()
-  // fails with InvalidConfiguration.
+  // never creates a volume and never resets a valid one of this format: if the
+  // process mode, the eviction mode or the layout of the file is not this
+  // cache's, start() fails with InvalidConfiguration.  A volume created with
+  // an explicit stripe_size needs the same stripe_size here.
   size_t size = 0;
 
   // Which tier this volume serves.  kDefault volumes participate in the

@@ -26,6 +26,8 @@
 // timeout that exists: a blocking LockFileEx/fcntl bug must surface as a red
 // test in seconds, not a hung 45-minute job.
 
+#include <algorithm>
+#include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <chrono>
@@ -668,57 +670,181 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "reset gate: an unsized single-process opener resets a volume that "
-    "differs only in its retention chunk count",
-    "[reset-gate-spawn][open]") {
-  // The one mismatch that does not refuse an unsized opener for good: both
-  // are single-process and retaining, and only the stripe size, which the
-  // opener does not know, differs.  Such a volume keeps no entries over a
-  // restart, so an idle one has nothing to lose; a live one is protected by
-  // the gate.
+    "reset gate: an unsized opener with another stripe size is refused even "
+    "when the stripe count is the same",
+    "[reset-gate-spawn][multiprocess][open]") {
+  const bool multi_process = GENERATE(true, false);
+  CAPTURE(multi_process);
   TempCacheDir tmp;
   const std::string path = tmp.path();
-  CacheConfig config = config_for(false);
-  config.wrap_retention = true;
-  const auto chunk_count = [](const std::string& file) {
-    std::ifstream f(file, std::ios::in | std::ios::binary);
-    f.seekg(offsetof(VolumeHeader, retain_chunks));
-    uint16_t chunks = 0;
-    f.read(reinterpret_cast<char*>(&chunks), sizeof(chunks));
-    REQUIRE(f.good());
-    return chunks;
-  };
-
-  auto created = Cache::create(config);
-  REQUIRE(created.has_value());
-  Cache& owner = **created;
+  constexpr int kKeys = 4000;
+  const auto key = [](int i) { return "key-" + std::to_string(i); };
+  // 16 stripes of 128 MiB; automatic stripes would be 16 larger ones.
   VolumeConfig volume;
   volume.path = path;
-  volume.size = size_t{256} * 1024 * 1024;
+  volume.size = size_t{2100} * 1024 * 1024;
   volume.stripe_size = size_t{128} * 1024 * 1024;
+  auto created = Cache::create(config_for(multi_process));
+  REQUIRE(created.has_value());
+  Cache& owner = **created;
   REQUIRE(owner.add_volume(volume).has_value());
   REQUIRE(owner.start().has_value());
-  put(owner, "key");
-  const std::string file = owner.volume_files()[0].file_path;
+  REQUIRE(owner.stats().stripe_count == 16);
+  for (int i = 0; i < kKeys; ++i) {
+    put(owner, key(i));
+  }
 
-  auto other = make_cache(config, path, 0);
-  REQUIRE(other->volume_files()[0].file_path == file);
-  const auto refused = other->start();
-  REQUIRE_FALSE(refused.has_value());
-  CHECK(refused.error() == CacheError::ResetRefusedLivePeer);
-  CHECK(has(owner, "key"));
+  auto other = make_cache(config_for(multi_process), path, 0);
+  check_refused(*other);
+  int found = 0;
+  for (int i = 0; i < kKeys; ++i) {
+    found += has(owner, key(i)) ? 1 : 0;
+  }
+  CHECK(found == kKeys);
 
-  owner.stop();
-  const uint16_t before = chunk_count(file);
-  REQUIRE(other->start().has_value());
-  CHECK(other->stats().resets_gate_verified == 1);
-  put(*other, "new");
-  CHECK(has(*other, "new"));
-  other->stop();
-  const uint16_t after = chunk_count(file);
-  CHECK(before != 0);
-  CHECK(after != 0);
-  CHECK(after != before);
+  // With the owner's stripe size it attaches.
+  volume.size = 0;
+  auto peer = Cache::create(config_for(multi_process));
+  REQUIRE(peer.has_value());
+  REQUIRE((*peer)->add_volume(volume).has_value());
+  REQUIRE((*peer)->start().has_value());
+  CHECK((*peer)->stats().stripe_bytes == owner.stats().stripe_bytes);
+  if (multi_process) {
+    CHECK(has(**peer, key(1)));
+  }
+}
+
+TEST_CASE("reset gate: an unsized opener has the owner's layout or is refused",
+          "[reset-gate-spawn][multiprocess][open]") {
+  // Every pair of an owner's size and stripe size and an opener's stripe
+  // size.  The expected answer comes from the layouts themselves.
+  constexpr size_t kMiB = size_t{1024} * 1024;
+  const bool multi_process = GENERATE(true, false);
+  const size_t size = GENERATE(size_t{64}, size_t{130}, size_t{300},
+                               size_t{2049}, size_t{2100}, size_t{2305}) *
+                      kMiB;
+  const std::vector<size_t> stripe_sizes = {
+      0, 128 * kMiB, 129 * kMiB, 128 * kMiB + 4096, 144 * kMiB, 256 * kMiB};
+  // Stripe count, stripe size and what is added to the last stripe.
+  const auto layout = [&](size_t stripe_size) {
+    const size_t usable = size - VolumeHeader::kSize;
+    if (stripe_size == 0) {
+      const size_t count = std::clamp<size_t>(
+          (usable + 16 * kMiB) / (32 * kMiB), size_t{1}, size_t{16});
+      const size_t each = usable / count / 4096 * 4096;
+      return std::array<size_t, 3>{count, each, usable - (each * count)};
+    }
+    if (usable < stripe_size) {
+      return std::array<size_t, 3>{1, usable, 0};
+    }
+    return std::array<size_t, 3>{usable / stripe_size, stripe_size, 0};
+  };
+  int attached = 0;
+  int refused = 0;
+  for (const size_t owners : stripe_sizes) {
+    TempCacheDir tmp;
+    VolumeConfig volume;
+    volume.path = tmp.path();
+    volume.size = size;
+    volume.stripe_size = owners;
+    auto owner = Cache::create(config_for(multi_process));
+    REQUIRE(owner.has_value());
+    REQUIRE((*owner)->add_volume(volume).has_value());
+    REQUIRE((*owner)->start().has_value());
+    put(**owner, "key");
+    for (const size_t openers : stripe_sizes) {
+      CAPTURE(multi_process, size, owners, openers);
+      volume.size = 0;
+      volume.stripe_size = openers;
+      auto opener = Cache::create(config_for(multi_process));
+      REQUIRE(opener.has_value());
+      REQUIRE((*opener)->add_volume(volume).has_value());
+      const auto started = (*opener)->start();
+      CHECK(started.has_value() == (layout(owners) == layout(openers)));
+      if (started.has_value()) {
+        ++attached;
+        CHECK((*opener)->stats().stripe_bytes ==
+              (*owner)->stats().stripe_bytes);
+      } else {
+        ++refused;
+        CHECK(started.error() == CacheError::InvalidConfiguration);
+      }
+      CHECK(has(**owner, "key"));
+    }
+  }
+  CHECK(attached >= static_cast<int>(stripe_sizes.size()));
+  if (size > 300 * kMiB) {
+    CHECK(refused > 0);
+  }
+}
+
+TEST_CASE("reset gate: the layout check does not depend on the file's name",
+          "[reset-gate-spawn][multiprocess][open]") {
+  constexpr size_t kMiB = size_t{1024} * 1024;
+  TempCacheDir tmp;
+  VolumeConfig volume;
+  volume.path = tmp.path();
+  volume.size = 2100 * kMiB;
+  volume.stripe_size = 128 * kMiB;
+  std::string file;
+  const auto start = [](const VolumeConfig& config) {
+    auto cache = Cache::create(config_for(true));
+    REQUIRE(cache.has_value());
+    REQUIRE((*cache)->add_volume(config).has_value());
+    auto started = (*cache)->start();
+    return std::pair{std::move(*cache), started};
+  };
+  SECTION("configured with the name of another layout") {
+    // The name automatic stripes would give.
+    file = fingerprint_cache_path(tmp.path(), volume.size, 0,
+                                  /*mmap_directory=*/true);
+    volume.path = file;
+    const auto [owner, started] = start(volume);
+    REQUIRE(started.has_value());
+    put(*owner, "key");
+    // An opener with a size and that other layout does not attach either.
+    VolumeConfig sized = volume;
+    sized.stripe_size = 0;
+    const auto [peer, peer_started] = start(sized);
+    REQUIRE_FALSE(peer_started.has_value());
+    CHECK(peer_started.error() == CacheError::ResetRefusedLivePeer);
+    CHECK(has(*owner, "key"));
+  }
+  SECTION("renamed") {
+    std::string created;
+    {
+      const auto [owner, started] = start(volume);
+      REQUIRE(started.has_value());
+      put(*owner, "key");
+      created = owner->volume_files()[0].file_path;
+    }
+    file = tmp.path("renamed.dat");
+    std::filesystem::rename(created, file);
+  }
+  volume.path = file;
+  volume.size = 0;
+  volume.stripe_size = 0;
+  {
+    const auto [opener, started] = start(volume);
+    REQUIRE_FALSE(started.has_value());
+    CHECK(started.error() == CacheError::InvalidConfiguration);
+  }
+  volume.stripe_size = 128 * kMiB;
+  {
+    const auto [opener, started] = start(volume);
+    REQUIRE(started.has_value());
+    CHECK(has(*opener, "key"));
+  }
+  // A volume that does not say what its layout is.
+  {
+    std::fstream f(file, std::ios::in | std::ios::out | std::ios::binary);
+    f.seekp(offsetof(VolumeHeader, layout_fingerprint));
+    f.write(std::string(8, '\0').data(), 8);
+    REQUIRE(f.good());
+  }
+  const auto [opener, started] = start(volume);
+  REQUIRE_FALSE(started.has_value());
+  CHECK(started.error() == CacheError::InvalidConfiguration);
 }
 
 TEST_CASE(
