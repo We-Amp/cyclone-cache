@@ -326,9 +326,8 @@ TEST_CASE("Small-tier sizing rules", "[smalltier][sizing]") {
     REQUIRE(cache->volume_count() == 2);
     REQUIRE(cache->small_tier_active());
 
-    // 25% of 1GB is far above the floor, so the carve-out is exact
-    // (total / 100 * pct, matching the implementation's overflow-safe math).
-    const size_t expected_small = kTotal / 100 * 25;
+    // 25% of 1GB is 256MB: exactly two whole stripes plus the header.
+    const size_t expected_small = 2 * kMinStripe + kVolumeHeaderSize;
     REQUIRE(std::filesystem::file_size(fp_small(path, expected_small, false)) ==
             expected_small);
     REQUIRE(std::filesystem::file_size(
@@ -366,7 +365,8 @@ TEST_CASE("Small-tier sizing rules", "[smalltier][sizing]") {
     REQUIRE(cache->volume_count() == 2);
     REQUIRE(cache->small_tier_active());
 
-    const size_t expected_small = kTotal / 100 * 50;
+    // 50% of 768MB is 384MB: three whole stripes plus the header.
+    const size_t expected_small = 3 * kMinStripe + kVolumeHeaderSize;
     REQUIRE(std::filesystem::file_size(fp_small(path, expected_small, false)) ==
             expected_small);
     REQUIRE(std::filesystem::file_size(
@@ -620,4 +620,65 @@ TEST_CASE("Small-tier reads do not pollute default-tier hit counts",
   }
 
   cleanup(path);
+}
+
+TEST_CASE("Small tier is sized in whole stripes", "[smalltier][sizing]") {
+  // (total, percent) -> small-tier stripes.  The share is rounded to the
+  // nearest whole 128 MB stripe and the volume gets exactly those stripes
+  // plus its header, so no configured byte sits in an unusable tail.
+  const struct {
+    size_t total;
+    uint32_t percent;
+    size_t stripes;
+    size_t old_small;  // the pre-whole-stripe size: total / 100 * pct, floored
+  } kRows[] = {
+      {1024 * kMB, 10, 1, kMinStripe + kVolumeHeaderSize},  // module default
+      {1024 * kMB, 20, 2, 1024 * kMB / 100 * 20},
+      {2048 * kMB, 10, 2, 2048 * kMB / 100 * 10},
+      {4096 * kMB, 10, 3, 4096 * kMB / 100 * 10},
+      {10000 * kMB, 10, 8, 10000 * kMB / 100 * 10},  // Envoy default
+  };
+  for (const bool mp : {false, true}) {
+    for (const auto &row : kRows) {
+      INFO("total=" << row.total << " pct=" << row.percent << " mp=" << mp);
+      const std::string path = temp_path("whole_stripes");
+      CacheConfig config;
+      config.ram_cache_size = 0;
+      config.set_small_tier_percent(row.percent);
+      if (mp) {
+        config.set_multi_process(0, 1);
+        config.set_enable_checksum(true);
+      }
+      auto cache = Cache::create(config).value();
+      REQUIRE(cache->add_volume(path, row.total).has_value());
+      REQUIRE(cache->small_tier_active());
+      const size_t small = row.stripes * kMinStripe + kVolumeHeaderSize;
+      const auto files = cache->volume_files();
+      REQUIRE(files.size() == 2);
+      CHECK(files[0].file_path == fp_default(path, row.total - small, mp));
+      CHECK(files[1].file_path == fp_small(path, small, mp));
+      // The name encodes the stripe geometry, not the raw size: it changes
+      // with the stripe count only.  At 4 GB / 10% the count stays 3, so the
+      // existing ".small" is reopened (warm) under the same name.
+      const bool same_count =
+          (row.old_small - kVolumeHeaderSize) / kMinStripe == row.stripes;
+      CHECK((fp_small(path, row.old_small, mp) == files[1].file_path) ==
+            same_count);
+      cleanup(path);
+    }
+  }
+}
+
+TEST_CASE("Small tier: every byte past the two headers is stripe space",
+          "[smalltier][sizing]") {
+  for (const uint32_t percent : {10U, 20U}) {
+    INFO("percent=" << percent);
+    const std::string path = temp_path("whole_stripes_bytes");
+    constexpr size_t kTotal = 1024 * kMB;
+    auto cache = make_cache(path, kTotal, percent);
+    REQUIRE(cache->small_tier_active());
+    CHECK(cache->stats().stripe_bytes == kTotal - 2 * kVolumeHeaderSize);
+    cache->stop();
+    cleanup(path);
+  }
 }

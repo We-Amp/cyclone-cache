@@ -407,9 +407,16 @@ struct SmallTierSizes {
 //
 // Rules:
 //   - percent is clamped to [1, 50].
-//   - The small volume gets at least min_stripes stripes of kMinStripeSize
-//     (plus the volume header).  min_stripes is 1, except in multi-process
-//     mode where it is total_processes: stripe i is writable only by process
+//   - The small volume is sized in WHOLE stripes: k stripes of
+//     kMinStripeSize plus the volume header, with k the configured share
+//     rounded to the nearest stripe count.  Its explicit-stripe geometry
+//     (compute_stripe_geometry in volume.cpp) rounds the stripe count down,
+//     leaving any tail unused, so sizing it to anything but a whole number of
+//     stripes plus the header wasted up to one stripe of configured space.
+//     The default volume takes the rest on the auto geometry, which tiles it
+//     with no tail.
+//   - k is at least min_stripes: 1, except in multi-process mode where it is
+//     total_processes: stripe i is writable only by process
 //     i % total_processes, so a small volume with fewer stripes than
 //     processes would leave some processes permanently unable to write
 //     small-tier entries (their writes would all be rejected NotOwned and
@@ -418,7 +425,8 @@ struct SmallTierSizes {
 //     total_processes restores exactly the default tier's per-process write
 //     ownership model; the cost is a larger small-volume floor.
 //   - The remainder must leave the default volume at least one
-//     kMinStripeSize stripe; otherwise the tier is disabled.
+//     kMinStripeSize stripe: k shrinks toward min_stripes until it does, and
+//     the tier is disabled when even min_stripes does not fit.
 std::optional<SmallTierSizes> compute_small_tier_sizes(
     size_t total_size, uint32_t percent, const MultiProcessConfig &mp_config) {
   if (percent == 0 || total_size == 0) {
@@ -428,16 +436,23 @@ std::optional<SmallTierSizes> compute_small_tier_sizes(
 
   const size_t min_stripes =
       mp_config.enabled ? std::max<size_t>(mp_config.total_processes, 1) : 1;
-  const size_t small_floor = min_stripes * kMinStripeSize + VolumeHeader::kSize;
   const size_t default_floor = kMinStripeSize + VolumeHeader::kSize;
 
   // total_size / 100 first to avoid overflow on very large totals.
-  const size_t small_size = std::max(total_size / 100 * pct, small_floor);
-
-  if (total_size < small_size + default_floor) {
+  const size_t share = total_size / 100 * pct;
+  size_t stripes =
+      std::max((share + kMinStripeSize / 2) / kMinStripeSize, min_stripes);
+  const auto small_size = [&] {
+    return stripes * kMinStripeSize + VolumeHeader::kSize;
+  };
+  while (stripes > min_stripes && (total_size < small_size() ||
+                                   total_size - small_size() < default_floor)) {
+    --stripes;
+  }
+  if (total_size < small_size() || total_size - small_size() < default_floor) {
     return std::nullopt;  // Too small to host both tiers — disable gracefully.
   }
-  return SmallTierSizes{total_size - small_size, small_size};
+  return SmallTierSizes{total_size - small_size(), small_size()};
 }
 
 }  // namespace

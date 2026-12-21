@@ -508,7 +508,9 @@ struct CacheConfig {
   // configured size is carved out into a physically separate small-object
   // volume (stored next to the main volume file, at "<path>.small") that only
   // Tier::kSmall operations route to.  The default volume keeps the
-  // remainder.  Values are clamped to [1, 50].
+  // remainder.  Values are clamped to [1, 50].  The small volume is sized in
+  // whole 128 MB stripes (plus its header): the percentage is rounded to the
+  // nearest stripe count, so every configured byte is usable.
   //
   // Sizing guards (applied at add_volume() time):
   //   - The small volume is never smaller than one minimum-size stripe

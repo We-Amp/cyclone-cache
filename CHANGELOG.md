@@ -33,6 +33,12 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   tier are unchanged. A multi-volume cache starts cold once; processes
   sharing a multi-volume set must be restarted together and must add the
   same volumes, in the same order, with the same sizes.
+- **The small-object tier left up to 128 MiB of its configured space
+  unused.** Its share (`small_tier_percent`) is now rounded to whole 128 MiB
+  stripes plus the volume header, and the main volume takes the rest, so
+  every configured byte is usable. The default of 10% of a 1 GiB cache is
+  unchanged. For other sizes the small tier may grow or shrink by part of a
+  stripe; such caches get new file names and start cold once.
 - ThreadSanitizer no longer reports the directory's lock-free lookups
   (`Directory`/`MmapDirectory` probe) as data races, so embedders no longer
   need TSan suppressions for them. Builds without TSan are unchanged.
