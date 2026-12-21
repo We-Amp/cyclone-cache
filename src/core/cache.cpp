@@ -8,16 +8,23 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <exception>
 #include <functional>
+#include <iterator>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <shared_mutex>
+#include <string>
 #include <thread>
+#include <vector>
 
 #ifndef _WIN32
 #include <unistd.h>  // getpid() for fork-safety detection in stop()
 #endif
 
+#include "../io/win_path.hpp"
 #include "../optimization/optimization_engine.hpp"
 #include "../ram_cache/ram_cache.hpp"
 #include "cyclone/detail/expected_compat.hpp"
@@ -344,6 +351,41 @@ struct Cache::Impl {
   CacheStats stats;
   AtomicFlushStats
       flush_stats;  // Thread-safe counters for hit tracker callbacks
+  // CacheStats fields of the same names.  Atomic: reclaim_cache_files() adds
+  // to the first through a const Cache.
+  std::atomic<uint64_t> reclaimed_bytes{0};
+  std::atomic<uint64_t> lock_degraded_opens{0};
+
+  // The open volumes as reclaim_directory() takes them; nullopt when the
+  // file of one is not known, in which case nothing may be removed.  The
+  // caller holds the gate.
+  [[nodiscard]] std::optional<std::vector<ReclaimLiveVolume>>
+  reclaim_live_volumes() const {
+    std::vector<ReclaimLiveVolume> live;
+    live.reserve(volumes.size());
+    for (size_t i = 0; i < volumes.size(); ++i) {
+      const Volume &volume = *volumes[i];
+      if (!volume.is_open()) {
+        return std::nullopt;
+      }
+      ReclaimLiveVolume entry;
+      entry.configured_path = volume_files[i].configured_path;
+      entry.file_path = volume_files[i].file_path;
+      entry.tier = volume_files[i].tier;
+      if (volume.config().owner) {
+        entry.owner_uid = volume.config().owner->uid;
+      }
+#ifndef _WIN32
+      const auto identity = volume.backing_identity();
+      if (!identity) {
+        return std::nullopt;
+      }
+      entry.identity = *identity;
+#endif
+      live.push_back(std::move(entry));
+    }
+    return live;
+  }
 };
 
 Cache::Cache() : _impl(std::make_unique<Impl>()) {
@@ -453,6 +495,46 @@ std::optional<SmallTierSizes> compute_small_tier_sizes(
     return std::nullopt;  // Too small to host both tiers — disable gracefully.
   }
   return SmallTierSizes{total_size - small_size(), small_size()};
+}
+
+// Opens a volume for Cache::start().  A failure another process causes for a
+// moment (Volume::OpenRetry) is retried; every other one, above all a reset
+// refused for a live peer, is returned at once.  The last attempt accepts an
+// open without the lifetime lock when the lock call keeps failing with an
+// error that proves nothing: a cache without it is better than no cache.
+constexpr int kOpenRetries = 5;
+constexpr std::chrono::milliseconds kOpenRetryDelay{20};
+
+std::expected<void, CacheError> open_with_retries(Volume &volume) {
+  for (int left = kOpenRetries;; --left) {
+    volume.set_unlocked_open_on_ambiguous_lock(left == 0);
+    auto result = volume.open();
+    if (result || left == 0 ||
+        volume.last_open_retry() == Volume::OpenRetry::kNone) {
+      return result;
+    }
+    std::this_thread::sleep_for(kOpenRetryDelay);
+  }
+}
+
+const char *reclaim_class_name(ReclaimClass cls) {
+  switch (cls) {
+    case ReclaimClass::kSupersededFormat:
+      return "other cache file format";
+    case ReclaimClass::kLegacy:
+      return "legacy file name";
+    case ReclaimClass::kOrphan:
+      return "no longer used";
+  }
+  return "unknown";
+}
+
+uint64_t total_bytes(const std::vector<ReclaimedFile> &files) {
+  uint64_t bytes = 0;
+  for (const ReclaimedFile &file : files) {
+    bytes += file.bytes;
+  }
+  return bytes;
 }
 
 }  // namespace
@@ -659,13 +741,27 @@ std::expected<void, CacheError> Cache::start() {
     return make_unexpected(CacheError::InvalidConfiguration);
   }
 
+  // Two ways to ask for old files to be removed, with different rules.
+  if (_impl->config.gc_superseded_on_start &&
+      _impl->config.reclaim_policy != ReclaimPolicy::kOff) {
+    return make_unexpected(CacheError::InvalidConfiguration);
+  }
+
   for (auto &volume : _impl->volumes) {
-    auto result = volume->open();
+    auto result = open_with_retries(*volume);
     if (!result) {
       for (auto &v : _impl->volumes) {
         v->close();
       }
       return result;
+    }
+    if (volume->lock_degraded_open()) {
+      _impl->lock_degraded_opens.fetch_add(1, std::memory_order_relaxed);
+      std::fprintf(stderr,
+                   "cyclone: opened volume %s without its lifetime lock: the "
+                   "lock call keeps failing; other processes cannot see that "
+                   "the file is in use\n",
+                   volume->config().path.c_str());
     }
   }
 
@@ -686,6 +782,32 @@ std::expected<void, CacheError> Cache::start() {
     gc_superseded_volumes(live);
   }
 #endif
+
+  // CacheConfig::reclaim_policy, at the same point and for the same reason:
+  // every volume is open and locked.  Never orphans: another cache may be
+  // about to open its file in this directory.
+  if (_impl->config.reclaim_policy == ReclaimPolicy::kSuperseded) {
+    if (const auto live = _impl->reclaim_live_volumes()) {
+      std::set<std::string> dirs;
+      for (const ReclaimLiveVolume &volume : *live) {
+        const std::string dir =
+            path_to_utf8(utf8_to_path(volume.configured_path).parent_path());
+        dirs.insert(dir.empty() ? "." : dir);
+      }
+      for (const std::string &dir : dirs) {
+        const auto removed =
+            reclaim_directory(dir, *live, /*complete=*/false, ReclaimOptions{});
+        for (const ReclaimedFile &file : removed) {
+          std::fprintf(
+              stderr, "cyclone: removed old cache file %s (%llu bytes, %s)\n",
+              file.path.c_str(), static_cast<unsigned long long>(file.bytes),
+              reclaim_class_name(file.cls));
+        }
+        _impl->reclaimed_bytes.fetch_add(total_bytes(removed),
+                                         std::memory_order_relaxed);
+      }
+    }
+  }
 
   // Size-weighted default routing (select_volume): every volume is open
   // here, so an unsized one has its size.
@@ -1263,6 +1385,11 @@ CacheStats Cache::stats() const {
       _impl->flush_stats.hit_flush_lock_contended.load(
           std::memory_order_relaxed);
 
+  result.reclaimed_bytes =
+      _impl->reclaimed_bytes.load(std::memory_order_relaxed);
+  result.lock_degraded_opens =
+      _impl->lock_degraded_opens.load(std::memory_order_relaxed);
+
   bool have_wrap = false;
   for (const auto &volume : _impl->volumes) {
     auto vs = volume->stats();
@@ -1367,6 +1494,55 @@ void Cache::reset_stats() {
   _impl->flush_stats.hit_flush_fsyncs.store(0, std::memory_order_relaxed);
   _impl->flush_stats.hit_flush_lock_contended.store(0,
                                                     std::memory_order_relaxed);
+  _impl->reclaimed_bytes.store(0, std::memory_order_relaxed);
+  _impl->lock_degraded_opens.store(0, std::memory_order_relaxed);
+}
+
+// reclaim_cache_files()'s way into a Cache.
+struct ReclaimAccess {
+  // The files of a started cache; nullopt when they are not known.
+  static std::optional<std::vector<ReclaimLiveVolume>> live_volumes(
+      const Cache &cache) {
+    // Gate-free first: a forked child that stopped its inherited cache may
+    // not touch the gate (see Cache::stop()).
+    if (!cache._impl->running) {
+      return std::nullopt;
+    }
+    std::shared_lock lock(cache._impl->reader_gate());
+    if (!cache._impl->running) {
+      return std::nullopt;
+    }
+    return cache._impl->reclaim_live_volumes();
+  }
+  static void add_reclaimed(const Cache &cache, uint64_t bytes) {
+    cache._impl->reclaimed_bytes.fetch_add(bytes, std::memory_order_relaxed);
+  }
+};
+
+std::vector<ReclaimedFile> reclaim_cache_files(const std::string &dir,
+                                               const LiveSet &live,
+                                               const ReclaimOptions &options) {
+  std::vector<ReclaimLiveVolume> volumes;
+  try {
+    for (const Cache *cache : live.caches) {
+      if (cache == nullptr) {
+        return {};
+      }
+      auto files = ReclaimAccess::live_volumes(*cache);
+      if (!files) {
+        return {};  // a cache whose files are not known could lose one
+      }
+      volumes.insert(volumes.end(), std::make_move_iterator(files->begin()),
+                     std::make_move_iterator(files->end()));
+    }
+  } catch (const std::exception &) {
+    return {};
+  }
+  auto removed = reclaim_directory(dir, volumes, live.complete, options);
+  if (!live.caches.empty()) {
+    ReclaimAccess::add_reclaimed(*live.caches.front(), total_bytes(removed));
+  }
+  return removed;
 }
 
 const CacheConfig &Cache::config() const { return _impl->config; }

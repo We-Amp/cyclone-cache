@@ -15,6 +15,7 @@
 #include "cyclone/error.hpp"
 #include "cyclone/handle.hpp"
 #include "cyclone/key.hpp"
+#include "cyclone/reclaim.hpp"
 #include "cyclone/task.hpp"
 
 namespace cyclone {
@@ -327,6 +328,17 @@ struct CacheStats {
   // default_tier_* and small_tier_*.
   TierStats default_tier;
   TierStats small_tier;
+
+  // Bytes of old cache files this cache removed (CacheConfig::reclaim_policy
+  // at start(), and reclaim_cache_files() calls that named it first in the
+  // live set).  Mirrored in CycloneCacheStats.
+  uint64_t reclaimed_bytes = 0;
+  // Volume opens that went ahead without the cross-process lifetime lock
+  // because the lock call kept failing with an error that does not prove the
+  // filesystem lacks locks (for example ENOLCK), after start() retried.  Such
+  // an open works as before, but a peer cannot see it.  Expected 0.
+  // Mirrored in CycloneCacheStats.
+  uint64_t lock_degraded_opens = 0;
 };
 
 // Thread-safe counters for stats updated from background threads (hit tracker).
@@ -545,6 +557,7 @@ class Cache {
 
  private:
   friend class OptimizationEngine;
+  friend struct ReclaimAccess;
 
   [[nodiscard]] std::expected<
       std::pair<std::shared_lock<std::shared_mutex>, Volume *>, CacheError>

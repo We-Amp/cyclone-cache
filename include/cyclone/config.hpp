@@ -298,6 +298,20 @@ struct OptimizationConfig {
   }
 };
 
+// Which old cache files Cache::start() removes from the directories of its
+// own volumes (CacheConfig::reclaim_policy).  See reclaim_cache_files in
+// cyclone/reclaim.hpp for the proofs every removal passes.
+enum class ReclaimPolicy : std::uint8_t {
+  // Remove nothing (the default).
+  kOff = 0,
+  // Remove files of another cache file format (older or newer) that share a
+  // volume's base name, and the un-fingerprinted file at a volume's
+  // configured path (and its ".small" sibling).  Never a file of the current
+  // format under another geometry: those are removed only by
+  // reclaim_cache_files() with include_orphans.
+  kSuperseded = 1,
+};
+
 struct CacheConfig {
   // In-memory (RAM) tier size.  0 disables the RAM tier outright: the cache
   // runs disk-only (see Cache::Cache, which only builds a RamCache when this
@@ -554,7 +568,30 @@ struct CacheConfig {
   // valid Cyclone volume parked under a matching name -- such a foreign file
   // would also be reclaimed.  Enable ONLY when the cache directory is owned
   // exclusively by this cache path.
+  //
+  // DEPRECATED in favour of reclaim_policy, which also removes the legacy
+  // un-fingerprinted file, runs on Windows and refuses network filesystems.
+  // Kept with exactly its old behaviour; setting both is
+  // CacheError::InvalidConfiguration at start().
   bool gc_superseded_on_start = false;
+
+  // Old cache files start() removes, after every volume has opened (default
+  // kOff).  kSuperseded removes, in the directory of each of this cache's
+  // volumes, files of another cache file format (older or newer) with a
+  // volume's base name and the un-fingerprinted file at a volume's
+  // configured path (plus ".small").  A file is removed only when no process
+  // has it open, it is a plain file with one link owned by the volume owner
+  // (VolumeConfig::owner, else this process's user; a root process also
+  // removes a root-owned file with a valid volume header), and it starts
+  // with a volume header (or, for the legacy name, is empty).  Directories
+  // on network or shared filesystems are skipped.  Failures are silent
+  // skips; start() never fails because of reclaim.  One line per removed
+  // file goes to stderr; CacheStats::reclaimed_bytes counts the bytes.
+  //
+  // Enable it only for a directory used by this cache alone (or by caches
+  // configured with the same sizes): another cache that uses the same base
+  // name in the same directory loses its files while it is not running.
+  ReclaimPolicy reclaim_policy = ReclaimPolicy::kOff;
 
   // Unlink superseded alternates on write (default ON); propagated to every
   // volume added to this cache.  See VolumeConfig::unlink_superseded_alternates
@@ -784,6 +821,10 @@ struct CacheConfig {
   }
   CacheConfig &set_gc_superseded_on_start(bool enable) {
     gc_superseded_on_start = enable;
+    return *this;
+  }
+  CacheConfig &set_reclaim_policy(ReclaimPolicy policy) {
+    reclaim_policy = policy;
     return *this;
   }
   CacheConfig &set_wrap_retention(bool enable) {

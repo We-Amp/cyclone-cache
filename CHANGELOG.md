@@ -470,6 +470,24 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Old cache files can be removed automatically.** An upgrade that changes
+  the cache file format, or a change of the cache size, starts a new file and
+  left the old one on disk for good. With `CacheConfig::reclaim_policy =
+  ReclaimPolicy::kSuperseded` (off by default), `start()` removes files of
+  other formats and the legacy un-fingerprinted file. `reclaim_cache_files()`
+  (new header `cyclone/reclaim.hpp`) does the same for one directory and, on
+  request, removes files of the current format that no cache uses any more.
+  Works on Linux, macOS and Windows. A file is removed only when no process
+  has it open, and never on a network or shared filesystem. C API:
+  `cyclone_cache_set_reclaim_policy()` and `cyclone_reclaim_cache_files()`.
+  - Turn it on only where the directory belongs to this cache. Two servers
+    sharing one directory with different sizes or versions remove each other's
+    files while the other is stopped: give each its own path.
+  - A rollback with the policy on also removes the newer version's files, so
+    the older version starts cold.
+  - New `CacheStats::reclaimed_bytes` and `CacheStats::lock_degraded_opens`,
+    also at the tail of `CycloneCacheStats`, which grows: rebuild every C
+    consumer against this header.
 - Per-tier statistics: `CacheStats::default_tier` and
   `CacheStats::small_tier` (`TierStats`: `entries`, `bucket_full_evictions`,
   `tag_collision_evictions`), and the same six values at the tail of
@@ -670,8 +688,22 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   smaller buffer: rebuild every consumer against this header (the same
   lockstep rule as the earlier tail appends).
 
+### Deprecated
+
+- `CacheConfig::gc_superseded_on_start`, in favour of `reclaim_policy`. Its
+  behaviour is unchanged. Setting both fails `start()` with
+  `InvalidConfiguration`.
+
 ### Changed
 
+- `Cache::start()` retries a volume open, up to five times 20 ms apart, when
+  another process briefly holds or replaces the file, and when the
+  cross-process lock call fails with an error that may pass (such as
+  `ENOLCK`). Such an error used to open the volume without its lock at once,
+  invisible to other processes; now that happens only when the error persists
+  through every retry, and is counted in `CacheStats::lock_degraded_opens`. A
+  reset refused because another process uses the volume is still reported at
+  once.
 - **Cache file format 10: every cache starts empty once after the
   upgrade.** Each stripe's directory is now sized from the stripe instead of
   being fixed at 16,384 buckets (65,536 entries): one bucket of four entries

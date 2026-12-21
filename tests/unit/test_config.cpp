@@ -327,6 +327,7 @@ void require_same_except_preset_fields(const CacheConfig &a,
   REQUIRE(a.fsync_after_hit_flush == b.fsync_after_hit_flush);
   REQUIRE(a.small_tier_percent == b.small_tier_percent);
   REQUIRE(a.gc_superseded_on_start == b.gc_superseded_on_start);
+  REQUIRE(a.reclaim_policy == b.reclaim_policy);
   REQUIRE(a.unlink_superseded_alternates == b.unlink_superseded_alternates);
   REQUIRE(a.wrap_retention == b.wrap_retention);
   REQUIRE(a.cross_process_ram_coherence == b.cross_process_ram_coherence);

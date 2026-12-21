@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 #include <span>
 #include <string>
@@ -33,6 +34,7 @@
 #include "cyclone/error.hpp"
 #include "cyclone/handle.hpp"
 #include "cyclone/key.hpp"
+#include "cyclone/reclaim.hpp"
 #include "cyclone/task.hpp"
 #include "directory.hpp"
 #include "document.hpp"
@@ -279,6 +281,42 @@ bool stem_is_fingerprinted(const std::string &stem);
 // `cyclone-6-<new>` on base `cyclone`).  Parse mirrors stem_is_fingerprinted
 // (no <regex>).  Defined in volume.cpp.
 std::string fingerprint_base_stem(const std::string &stem);
+
+// The format major of a fingerprinted stem ("<base>-<M>-<16 hex>"), or
+// nullopt when `stem` is not fingerprinted or M does not fit 32 bits.
+std::optional<uint32_t> fingerprint_major(const std::string &stem);
+
+// Filesystems reclaim refuses (locks there are per client, so the lock proof
+// does not see a holder on another machine).  Linux statfs f_type magic, and
+// the BSD/macOS f_fstypename.
+bool reclaim_fs_magic_is_remote(uint64_t f_type);
+bool reclaim_fs_name_is_remote(const std::string &f_fstypename);
+
+// Reclaim's owner rule (POSIX): the file belongs to one of `owners`, or to
+// root when this process is root and the file has a valid volume header.
+bool reclaim_owner_allows(const std::set<uint32_t> &owners, uint32_t file_uid,
+                          uint32_t effective_uid, bool valid_header);
+
+// One volume whose file must stay, as reclaim_directory() sees it.
+struct ReclaimLiveVolume {
+  std::string configured_path;  // VolumeFileInfo::configured_path
+  std::string file_path;        // the on-disk (fingerprinted) path
+  Tier tier = Tier::kDefault;
+  std::optional<uint32_t> owner_uid;  // VolumeConfig::owner
+#ifndef _WIN32
+  std::pair<dev_t, ino_t> identity{};  // of the open file
+#endif
+};
+
+// The body of reclaim_cache_files() (cyclone/reclaim.hpp) for one directory,
+// over plain data so it holds no Cache lock while it works.  `live` is every
+// volume of the live set (in any directory: the keep-set is global), empty
+// for a caller without one; the base names and legacy names come from those
+// in `dir`.  include_orphans and the floor are applied as documented there.
+// Defined in volume.cpp.
+std::vector<ReclaimedFile> reclaim_directory(
+    const std::string &dir, const std::vector<ReclaimLiveVolume> &live,
+    bool complete, const ReclaimOptions &options);
 
 #ifndef _WIN32
 // POSIX opener-side inode re-validation (Volume::open_locked defense-in-depth):
@@ -1634,6 +1672,48 @@ class Volume : public std::enable_shared_from_this<Volume> {
   std::expected<void, CacheError> open();
   void close();
   bool is_open() const { return _fd >= 0; }
+
+  // Why the last open() failed, when the failure is one Cache::start()
+  // retries: a reclaimer (or another short-lived holder) can cause each of
+  // them for a moment.  kNone for every other failure, never retried; a
+  // reset refused for a live peer (CacheError::ResetRefusedLivePeer) is one
+  // of those.
+  enum class OpenRetry : uint8_t {
+    kNone,
+    kLockConflict,      // the shared lifetime lock met an exclusive holder
+    kInodeMismatch,     // the file at the path was replaced during the open
+    kAmbiguousLock,     // the lock call failed with an error that does not
+                        // prove the filesystem lacks locks (ENOLCK, ...)
+    kSharingViolation,  // Windows: another handle allows no sharing
+  };
+  [[nodiscard]] OpenRetry last_open_retry() const { return _last_open_retry; }
+  // When set, an open whose shared lifetime lock fails with an ambiguous
+  // error goes ahead without the lock (as before that error was told apart)
+  // instead of failing, and lock_degraded_open() reports it.  Cache::start()
+  // sets it for the last attempt only.
+  void set_unlocked_open_on_ambiguous_lock(bool enable) {
+    _unlocked_open_on_ambiguous_lock = enable;
+  }
+  // The current open went ahead without the lifetime lock on an ambiguous
+  // error (see above).  Cleared on every open().
+  [[nodiscard]] bool lock_degraded_open() const { return _lock_degraded_open; }
+
+#ifdef CYCLONE_TEST_SEAMS
+  // TEST-SEAM BUILDS ONLY.  While s_shared_lock_failures_for_test is
+  // nonzero, each shared lifetime-lock acquire fails with errno
+  // s_shared_lock_errno_for_test (POSIX) and decrements it.
+  static inline std::atomic<int> s_shared_lock_failures_for_test{0};
+  static inline std::atomic<int> s_shared_lock_errno_for_test{0};
+  // Opens that hold a descriptor and are about to take the init lock.
+  static inline std::atomic<int> s_opens_at_init_lock_for_test{0};
+  // Called by reclaim_directory() for each file it has locked, before its
+  // checks (false) and again just before the unlink (true).
+  static inline std::atomic<void (*)(bool before_unlink, const char *name)>
+      s_reclaim_hook_for_test{nullptr};
+  // Nonzero: reclaim_directory() takes this as the directory's filesystem
+  // type (a statfs f_type magic) instead of asking the kernel.
+  static inline std::atomic<uint64_t> s_reclaim_fs_magic_for_test{0};
+#endif
   // Sum of the stripe sizes of the open volume (0 when closed): the weight
   // Cache gives this volume in its size-weighted key routing.
   [[nodiscard]] uint64_t stripe_bytes() const noexcept {
@@ -1873,6 +1953,12 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // fell back to the historical ungated behaviour.  Surfaced via stats(); see
   // VolumeStats::reset_gate_degraded.  A GAUGE: cleared on every open().
   std::atomic<bool> _reset_gate_degraded{false};
+  // See last_open_retry() / set_unlocked_open_on_ambiguous_lock() /
+  // lock_degraded_open().  Written by open() only (Cache::start() holds the
+  // gate exclusively).
+  OpenRetry _last_open_retry = OpenRetry::kNone;
+  bool _unlocked_open_on_ambiguous_lock = false;
+  bool _lock_degraded_open = false;
   // See VolumeStats::whole_file_map_failed.  A GAUGE: cleared on every open().
   std::atomic<bool> _whole_file_map_failed{false};
   // Monotonic COUNTERS of resets that actually wiped data, split by the gate
