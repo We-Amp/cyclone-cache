@@ -780,6 +780,10 @@ on stderr, whether or not another process holds the file and whatever
 restarts. Only a file without a valid header, or of another format version, is
 still reset by such an open, through the live-peer gate.
 
+After an upgrade or a resize, such an opener can start before the owner and
+find only the old file. If it is refused then, start it again once the owner is
+running, as when the owner has not created the volume yet.
+
 The guarantee is bounded: holds longer than
 `CacheConfig::lease_wrap_ceiling` (default 60s) are not protected — a
 continuously deferred wrap or mandatory frontier advance is eventually forced

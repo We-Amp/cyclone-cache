@@ -668,6 +668,60 @@ TEST_CASE(
 }
 
 TEST_CASE(
+    "reset gate: an unsized single-process opener resets a volume that "
+    "differs only in its retention chunk count",
+    "[reset-gate-spawn][open]") {
+  // The one mismatch that does not refuse an unsized opener for good: both
+  // are single-process and retaining, and only the stripe size, which the
+  // opener does not know, differs.  Such a volume keeps no entries over a
+  // restart, so an idle one has nothing to lose; a live one is protected by
+  // the gate.
+  TempCacheDir tmp;
+  const std::string path = tmp.path();
+  CacheConfig config = config_for(false);
+  config.wrap_retention = true;
+  const auto chunk_count = [](const std::string& file) {
+    std::ifstream f(file, std::ios::in | std::ios::binary);
+    f.seekg(offsetof(VolumeHeader, retain_chunks));
+    uint16_t chunks = 0;
+    f.read(reinterpret_cast<char*>(&chunks), sizeof(chunks));
+    REQUIRE(f.good());
+    return chunks;
+  };
+
+  auto created = Cache::create(config);
+  REQUIRE(created.has_value());
+  Cache& owner = **created;
+  VolumeConfig volume;
+  volume.path = path;
+  volume.size = size_t{256} * 1024 * 1024;
+  volume.stripe_size = size_t{128} * 1024 * 1024;
+  REQUIRE(owner.add_volume(volume).has_value());
+  REQUIRE(owner.start().has_value());
+  put(owner, "key");
+  const std::string file = owner.volume_files()[0].file_path;
+
+  auto other = make_cache(config, path, 0);
+  REQUIRE(other->volume_files()[0].file_path == file);
+  const auto refused = other->start();
+  REQUIRE_FALSE(refused.has_value());
+  CHECK(refused.error() == CacheError::ResetRefusedLivePeer);
+  CHECK(has(owner, "key"));
+
+  owner.stop();
+  const uint16_t before = chunk_count(file);
+  REQUIRE(other->start().has_value());
+  CHECK(other->stats().resets_gate_verified == 1);
+  put(*other, "new");
+  CHECK(has(*other, "new"));
+  other->stop();
+  const uint16_t after = chunk_count(file);
+  CHECK(before != 0);
+  CHECK(after != 0);
+  CHECK(after != before);
+}
+
+TEST_CASE(
     "reset gate: a sized opener still resets a file whose recorded process "
     "mode is not its own",
     "[reset-gate-spawn][multiprocess][open]") {

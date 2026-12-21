@@ -2850,7 +2850,10 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
                       : "it was created with wrap_retention off and this "
                         "cache has it on";
         } else if (geometry_mismatch || directory_version_mismatch) {
-          wrong = "its layout is not the one this cache derives";
+          wrong =
+              "its layout is not the one this cache derives; use the "
+              "stripe_size and the library version of the process that "
+              "created it";
         }
         if (wrong != nullptr) {
           std::fprintf(stderr,
