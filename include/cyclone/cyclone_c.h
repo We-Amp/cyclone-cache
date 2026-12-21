@@ -435,6 +435,33 @@ typedef struct {
    * struct, so rebuild every consumer against this header).  Process-local,
    * summed across volumes.  Expected near 0; see CYCLONE_BUSY. */
   uint64_t directory_read_timeouts;
+
+  /* Per-tier directory statistics (CacheStats::default_tier / small_tier;
+   * append-only extension at the TAIL, same lockstep-compilation caveat as
+   * above).  *_entries: directory entries the tier holds.  The eviction
+   * counts are the bucket_full_evictions / tag_collision_evictions events
+   * of that tier; in multi-process mode (enable_mmap_directory) they are
+   * CUMULATIVE ACROSS PROCESSES since the volume was created or last reset
+   * (kept in the shared directory), otherwise process-local.  The small_tier_*
+   * fields stay 0 when the small tier is off. */
+  uint64_t default_tier_entries;
+  uint64_t default_tier_bucket_full_evictions;
+  uint64_t default_tier_tag_collision_evictions;
+  uint64_t small_tier_entries;
+  uint64_t small_tier_bucket_full_evictions;
+  uint64_t small_tier_tag_collision_evictions;
+
+  /* Old cache files (append-only extension at the TAIL, same lockstep-
+   * compilation caveat as above; see CacheStats in cache.hpp).
+   *   reclaimed_bytes: bytes of old cache files removed for this cache
+   *     (cyclone_cache_set_reclaim_policy(), and
+   *     cyclone_reclaim_cache_files() calls that name it first).
+   *   lock_degraded_opens: volume opens that went ahead without the
+   *     cross-process lifetime lock because the lock call kept failing with
+   *     an error that does not prove the filesystem lacks locks.
+   *     Expected 0. */
+  uint64_t reclaimed_bytes;
+  uint64_t lock_degraded_opens;
 } CycloneCacheStats;
 
 /* --------------------------------------------------------------------------
@@ -525,6 +552,80 @@ CycloneError cyclone_cache_exists(CycloneCacheHandle *cache, const char *key,
                                   size_t key_len);
 CycloneError cyclone_cache_stats(CycloneCacheHandle *cache,
                                  CycloneCacheStats *out);
+
+/* --------------------------------------------------------------------------
+ * Removing old cache files
+ * --------------------------------------------------------------------------
+ *
+ * An upgrade that changes the cache file format, or a change of the cache
+ * size, starts a new file next to the old one.  These functions remove the
+ * old ones; nothing is removed unless one of them is called.  Which files,
+ * and what is checked before each removal, is documented in
+ * cyclone/reclaim.hpp.  In short: only names the cache itself generates (and
+ * its legacy file name), never a file any process has open, never on a
+ * network filesystem.
+ */
+
+typedef uint8_t CycloneReclaimPolicy;
+enum {
+  CYCLONE_RECLAIM_OFF = 0, /* Remove nothing (the default) */
+  /* Remove files of another cache file format, older or newer, and the
+   * legacy un-fingerprinted file. */
+  CYCLONE_RECLAIM_SUPERSEDED = 1
+};
+
+/*
+ * Applies a reclaim policy to a cache (CacheConfig::reclaim_policy).
+ * cyclone_cache_create() also starts the cache, so the policy takes effect in
+ * this call: CYCLONE_RECLAIM_SUPERSEDED removes the old files once, before it
+ * returns, and prints one line per file on stderr.  Each call with it runs
+ * another pass, also when the policy was set before.  Call it right after
+ * cyclone_cache_create(), and only for a directory used by this cache alone
+ * (or by caches configured with the same sizes).  Not a CycloneCacheConfig
+ * field, so that a caller built against another header version can never turn
+ * deletion on by accident.
+ *
+ * CYCLONE_INVALID_ARGUMENT for a NULL cache or an unknown policy.  A file
+ * that cannot be removed is not an error.
+ */
+CycloneError cyclone_cache_set_reclaim_policy(CycloneCacheHandle *cache,
+                                              CycloneReclaimPolicy policy);
+
+typedef uint8_t CycloneReclaimClass;
+enum {
+  CYCLONE_RECLAIM_CLASS_SUPERSEDED_FORMAT = 0,
+  CYCLONE_RECLAIM_CLASS_LEGACY = 1,
+  CYCLONE_RECLAIM_CLASS_ORPHAN = 2
+};
+
+/* Called once per removed file, on the calling thread, after the last
+ * removal.  `path` is valid during the call only. */
+typedef void (*CycloneReclaimCallback)(void *user_data, const char *path,
+                                       uint64_t bytes, CycloneReclaimClass cls);
+
+/*
+ * Removes old cache files from the directory `dir`
+ * (cyclone::reclaim_cache_files()).
+ *   caches/num_caches:  the live set: caches whose files must stay.  Their
+ *                       names say which files in `dir` are candidates, so an
+ *                       empty set removes nothing.
+ *   complete:           non-zero: no cache outside the set uses `dir`, in
+ *                       this process or another one.
+ *   include_orphans:    non-zero: also remove files of the current format
+ *                       that no cache of the set uses (another size).
+ *   incomplete_floor_s: with complete == 0, remove such a file only when it
+ *                       has not been written for this many seconds (0: no
+ *                       age check; on Windows a nonzero value keeps them
+ *                       all).  86400 is the C++ default.
+ *   on_removed:         may be NULL; receives user_data and each file.
+ *
+ * CYCLONE_INVALID_ARGUMENT for a NULL dir or a NULL cache.  A file that
+ * cannot be removed is not an error.
+ */
+CycloneError cyclone_reclaim_cache_files(
+    const char *dir, CycloneCacheHandle *const *caches, size_t num_caches,
+    int complete, int include_orphans, uint64_t incomplete_floor_s,
+    CycloneReclaimCallback on_removed, void *user_data);
 
 /* --------------------------------------------------------------------------
  * Tier-aware synchronous API

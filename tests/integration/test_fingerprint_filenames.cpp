@@ -471,36 +471,46 @@ TEST_CASE("volume_files reports configured and actual on-disk paths",
 // kFormatVersionMajor bump.  (Expected hashes independently recomputed from
 // the documented serialization: u16 LE format major, u8 mmap flag, u64 LE
 // {num_stripes, base_stripe_size, stripe_remainder}, then -- mmap volumes
-// only -- u16 LE MmapDirectory::kVersion.)
+// only -- u16 LE MmapDirectory::kVersion, then (format 10) u64 LE directory
+// buckets per stripe.)
 //
-// These values have moved four times: for the 6 -> 7 bump that leaves
+// These values have moved five times: for the 6 -> 7 bump that leaves
 // pre-depth-bound alternate chains behind, for the 7 -> 8 bump that
 // switches the document checksum to CRC-32C, (mmap name only) for
-// MmapDirectory::kVersion 2, the wrap-retention directory layout, and for
+// MmapDirectory::kVersion 2, the wrap-retention directory layout, for
 // the 8 -> 9 bump that extends the document checksum over the fixed
-// header.  Each time
+// header, and for the 9 -> 10 bump that sizes the directory from the
+// stripe (MmapDirectory::kVersion 3).  Each time
 // they were re-derived from the serialization above rather than copied from
 // the binary's output -- the re-derivation is checked by reproducing the
 // superseded hashes with the format major set back (v6: 7ddd9504877110d7 /
 // a43f01449dc2105d, v7: 0d9cd9759862d3ec / f9973954149ff08a; v8 without the
 // directory version: 93cd38a16f167c85; v8: 818adf88b413a69f /
-// 0614fc7c16097113).
+// 0614fc7c16097113; v9: c4b2a399312f69c8 / 8fc0260e3edbf078).
 TEST_CASE("fingerprint golden values pin the naming contract",
           "[fingerprint]") {
   // Auto stripes: 256 MiB, mmap on -> geometry {8, 33550336, 32704}.
   REQUIRE(fingerprint_cache_path("cyclone.dat", 256 * kMB, 0,
                                  /*mmap_directory=*/true) ==
-          "cyclone-9-c4b2a399312f69c8.dat");
+          "cyclone-10-88af6d65bb1caec8.dat");
   // Explicit stripes: 512 MiB + header, 128 MiB stripes, mmap off ->
   // geometry {4, 134217728, 0}.
   REQUIRE(fingerprint_cache_path(
               "cyclone.dat", 512 * kMB + VolumeHeader::kSize, 128 * kMB,
-              /*mmap_directory=*/false) == "cyclone-9-8fc0260e3edbf078.dat");
-  // The .small sibling keeps its full "cyclone.dat" stem as the base.
+              /*mmap_directory=*/false) == "cyclone-10-97ed68c32360f089.dat");
+  // The .small sibling keeps its full "cyclone.dat" stem as the base.  On
+  // the default tier the same geometry hashes the same.
   REQUIRE(fingerprint_cache_path("cyclone.dat.small",
                                  512 * kMB + VolumeHeader::kSize, 128 * kMB,
                                  /*mmap_directory=*/false) ==
-          "cyclone.dat-9-8fc0260e3edbf078.small");
+          "cyclone.dat-10-97ed68c32360f089.small");
+  // The small-object tier sizes the directory for 512-byte entries: 65,536
+  // buckets per 128 MiB stripe instead of the 16,384 floor, so the name
+  // differs from the default-tier one above.
+  REQUIRE(fingerprint_cache_path("cyclone.dat.small",
+                                 512 * kMB + VolumeHeader::kSize, 128 * kMB,
+                                 /*mmap_directory=*/false, Tier::kSmall) ==
+          "cyclone.dat-10-66b821fbc07a7390.small");
   // Below the header floor (adopt-existing-file mode, size resolved at
   // open()): the path is returned UNCHANGED -- never a garbage-geometry hash.
   REQUIRE(fingerprint_cache_path("cyclone.dat", 0, 0,

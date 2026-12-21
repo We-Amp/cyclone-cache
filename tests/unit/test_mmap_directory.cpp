@@ -1311,10 +1311,11 @@ TEST_CASE("MmapDirectory u32 chunk slot counts past 255",
 
 TEST_CASE("MmapDirectory layout: the retention region fits the old slack",
           "[mmap_directory][layout]") {
-  // 16384 buckets is the production directory (kDirectoryEntriesPerSegment).
-  // The retention region (G + 64 x u32 = 264 bytes) sits after the entries
-  // and must not move the page-rounded data offset (177 pages).
-  REQUIRE(MmapDirectory::required_size(size_t{16} * 1024) == 721224);
+  // 16384 buckets is the directory floor (kMinDirectoryBuckets), the size of
+  // every default stripe below ~256 MiB.  The retention region (G + 64 x u32
+  // + the two v3 shared eviction counters = 280 bytes) sits after the
+  // entries and must not move the page-rounded data offset (177 pages).
+  REQUIRE(MmapDirectory::required_size(size_t{16} * 1024) == 721240);
   REQUIRE((MmapDirectory::required_size(size_t{16} * 1024) + 4095) / 4096 ==
           177);
   REQUIRE(MmapDirectory::retention_offset(size_t{16} * 1024) % 8 == 0);

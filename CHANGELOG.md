@@ -21,6 +21,24 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **A cache with more than one default volume used only part of each
+  volume.** Keys were routed to a volume and to a stripe inside it by the
+  same hash bits, so each volume reached only 1/gcd(volumes, stripes) of its
+  stripes: two 512 MiB volumes held about half of what one 1 GiB volume
+  holds, four about a quarter. Keys were also split evenly whatever the
+  volume sizes. A key's volume now comes from a mix of the whole key hash,
+  weighted by each volume's size, so every stripe is used and a larger
+  volume takes a proportionally larger share. Caches with one default volume
+  (including every cache created through the C API) and the small-object
+  tier are unchanged. A multi-volume cache starts cold once; processes
+  sharing a multi-volume set must be restarted together and must add the
+  same volumes, in the same order, with the same sizes.
+- **The small-object tier left up to 128 MiB of its configured space
+  unused.** Its share (`small_tier_percent`) is now rounded to whole 128 MiB
+  stripes plus the volume header, and the main volume takes the rest, so
+  every configured byte is usable. The default of 10% of a 1 GiB cache is
+  unchanged. For other sizes the small tier may grow or shrink by part of a
+  stripe; such caches get new file names and start cold once.
 - ThreadSanitizer no longer reports the directory's lock-free lookups
   (`Directory`/`MmapDirectory` probe) as data races, so embedders no longer
   need TSan suppressions for them. Builds without TSan are unchanged.
@@ -452,6 +470,35 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **Old cache files can be removed automatically.** An upgrade that changes
+  the cache file format, or a change of the cache size, starts a new file and
+  left the old one on disk for good. With `CacheConfig::reclaim_policy =
+  ReclaimPolicy::kSuperseded` (off by default), `start()` removes files of
+  other formats and the legacy un-fingerprinted file. `reclaim_cache_files()`
+  (new header `cyclone/reclaim.hpp`) does the same for one directory and, on
+  request, removes files of the current format that no cache uses any more.
+  Works on Linux, macOS and Windows. A file is removed only when no process
+  has it open, and never on a network or shared filesystem. C API:
+  `cyclone_cache_set_reclaim_policy()` and `cyclone_reclaim_cache_files()`.
+  - Turn it on only where the directory belongs to this cache. Two servers
+    sharing one directory with different sizes or versions remove each other's
+    files while the other is stopped: give each its own path.
+  - An older version that starts at the same moment in the same directory may
+    fail to start once.
+  - A rollback with the policy on also removes the newer version's files, so
+    the older version starts cold.
+  - New `CacheStats::reclaimed_bytes` and `CacheStats::lock_degraded_opens`,
+    also at the tail of `CycloneCacheStats`, which grows: rebuild every C
+    consumer against this header.
+- Per-tier statistics: `CacheStats::default_tier` and
+  `CacheStats::small_tier` (`TierStats`: `entries`, `bucket_full_evictions`,
+  `tag_collision_evictions`), and the same six values at the tail of
+  `CycloneCacheStats` (`default_tier_*`, `small_tier_*`). In multi-process
+  mode the eviction counts are kept in the shared directory, so they cover
+  every process since the volume was created or last reset instead of one
+  process's share. `CycloneCacheStats` grows: rebuild every C consumer
+  against this header.
+
 - Fuzz targets for the asynchronous C API, HTTP metadata decoding and HTTP
   variant selection, run by the nightly fuzz job.
 - `CacheConfig::for_kv_tier()`: a static factory returning the recommended
@@ -643,7 +690,37 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   smaller buffer: rebuild every consumer against this header (the same
   lockstep rule as the earlier tail appends).
 
+### Deprecated
+
+- `CacheConfig::gc_superseded_on_start`, in favour of `reclaim_policy`. Its
+  behaviour is unchanged. Setting both fails `start()` with
+  `InvalidConfiguration`.
+
 ### Changed
+
+- `Cache::start()` retries a volume open, up to five times 20 ms apart, when
+  another process briefly holds or replaces the file, and when the
+  cross-process lock call fails with an error that may pass (such as
+  `ENOLCK`). Such an error used to open the volume without its lock at once,
+  invisible to other processes; now that happens only when the error persists
+  through every retry, and is counted in `CacheStats::lock_degraded_opens`. A
+  reset refused because another process uses the volume is still reported at
+  once.
+- **Cache file format 10: every cache starts empty once after the
+  upgrade.** Each stripe's directory is now sized from the stripe instead of
+  being fixed at 16,384 buckets (65,536 entries): one bucket of four entries
+  per 2 KiB of stripe on the small-object tier and per 16 KiB on default
+  volumes, at least 16,384 and at most 4,194,304 buckets. A 128 MiB
+  small-tier stripe now holds 262,144 entries instead of 65,536, so small
+  entries no longer run out of directory slots long before the space is
+  used (measured before: 31% of 512-byte entries and 60% of 1 KiB entries
+  kept at 0.8 times the tier's size). Default volumes up to about 4 GiB keep
+  their directory size; larger ones get more entries per stripe. The
+  directory costs 44 bytes per bucket, about 2% of a small-tier stripe and
+  0.3% of a default one. File names, the volume header and the mmap
+  directory version change, so the new files sit next to the old ones;
+  remove the old ones, or set `CacheConfig::reclaim_policy` to have
+  `start()` do it.
 
 - The fsync of every volume after each hit-count flush cycle is now opt-in,
   through `CacheConfig::fsync_after_hit_flush` (default off; C++ only). Hit

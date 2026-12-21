@@ -3,6 +3,7 @@
 
 #include "cyclone/cyclone_c.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
@@ -21,6 +22,7 @@
 #include <cxxabi.h>
 #endif
 
+#include "../io/win_path.hpp"
 #include "c_error_map.hpp"
 #include "cyclone/cache.hpp"
 
@@ -471,6 +473,17 @@ static CycloneError cache_stats_impl(CycloneCacheHandle *cache,
   out->alternate_carry_bytes = s.alternate_carry_bytes;
   out->alternates_carry_dropped = s.alternates_carry_dropped;
   out->directory_read_timeouts = s.directory_read_timeouts;
+  out->default_tier_entries = s.default_tier.entries;
+  out->default_tier_bucket_full_evictions =
+      s.default_tier.bucket_full_evictions;
+  out->default_tier_tag_collision_evictions =
+      s.default_tier.tag_collision_evictions;
+  out->small_tier_entries = s.small_tier.entries;
+  out->small_tier_bucket_full_evictions = s.small_tier.bucket_full_evictions;
+  out->small_tier_tag_collision_evictions =
+      s.small_tier.tag_collision_evictions;
+  out->reclaimed_bytes = s.reclaimed_bytes;
+  out->lock_degraded_opens = s.lock_degraded_opens;
   return CYCLONE_OK;
 }
 
@@ -478,6 +491,88 @@ CycloneError cyclone_cache_stats(CycloneCacheHandle *cache,
                                  CycloneCacheStats *out) {
   return guarded(CYCLONE_INTERNAL_ERROR,
                  [&] { return cache_stats_impl(cache, out); });
+}
+
+// ---------------------------------------------------------------------------
+// Removing old cache files
+// ---------------------------------------------------------------------------
+
+static_assert(CYCLONE_RECLAIM_CLASS_SUPERSEDED_FORMAT ==
+              static_cast<int>(ReclaimClass::kSupersededFormat));
+static_assert(CYCLONE_RECLAIM_CLASS_LEGACY ==
+              static_cast<int>(ReclaimClass::kLegacy));
+static_assert(CYCLONE_RECLAIM_CLASS_ORPHAN ==
+              static_cast<int>(ReclaimClass::kOrphan));
+
+static CycloneError set_reclaim_policy_impl(CycloneCacheHandle *cache,
+                                            CycloneReclaimPolicy policy) {
+  if (cache == nullptr || policy > CYCLONE_RECLAIM_SUPERSEDED) {
+    return CYCLONE_INVALID_ARGUMENT;
+  }
+  if (policy == CYCLONE_RECLAIM_OFF) {
+    return CYCLONE_OK;
+  }
+  const auto files = cache->cache->volume_files();
+  if (files.empty()) {
+    return CYCLONE_OK;
+  }
+  // A C cache has one configured path, so one directory.
+  const std::string dir =
+      path_to_utf8(utf8_to_path(files.front().configured_path).parent_path());
+  LiveSet live;
+  live.caches.push_back(cache->cache.get());
+  for (const ReclaimedFile &file :
+       reclaim_cache_files(dir.empty() ? "." : dir, live, ReclaimOptions{})) {
+    fprintf(stderr, "cyclone: removed old cache file %s (%llu bytes)\n",
+            file.path.c_str(), static_cast<unsigned long long>(file.bytes));
+  }
+  return CYCLONE_OK;
+}
+
+CycloneError cyclone_cache_set_reclaim_policy(CycloneCacheHandle *cache,
+                                              CycloneReclaimPolicy policy) {
+  return guarded(CYCLONE_INTERNAL_ERROR,
+                 [&] { return set_reclaim_policy_impl(cache, policy); });
+}
+
+static CycloneError reclaim_cache_files_impl(
+    const char *dir, CycloneCacheHandle *const *caches, size_t num_caches,
+    int complete, int include_orphans, uint64_t incomplete_floor_s,
+    CycloneReclaimCallback on_removed, void *user_data) {
+  if (dir == nullptr || (caches == nullptr && num_caches > 0)) {
+    return CYCLONE_INVALID_ARGUMENT;
+  }
+  LiveSet live;
+  live.complete = complete != 0;
+  for (size_t i = 0; i < num_caches; ++i) {
+    if (caches[i] == nullptr) {
+      return CYCLONE_INVALID_ARGUMENT;
+    }
+    live.caches.push_back(caches[i]->cache.get());
+  }
+  ReclaimOptions options;
+  options.include_orphans = include_orphans != 0;
+  // Capped at 100 years, which no file reaches: the C++ duration is signed.
+  options.incomplete_floor = std::chrono::seconds(
+      std::min<uint64_t>(incomplete_floor_s, uint64_t{3155760000}));
+  for (const ReclaimedFile &file : reclaim_cache_files(dir, live, options)) {
+    if (on_removed != nullptr) {
+      on_removed(user_data, file.path.c_str(), file.bytes,
+                 static_cast<CycloneReclaimClass>(file.cls));
+    }
+  }
+  return CYCLONE_OK;
+}
+
+CycloneError cyclone_reclaim_cache_files(
+    const char *dir, CycloneCacheHandle *const *caches, size_t num_caches,
+    int complete, int include_orphans, uint64_t incomplete_floor_s,
+    CycloneReclaimCallback on_removed, void *user_data) {
+  return guarded(CYCLONE_INTERNAL_ERROR, [&] {
+    return reclaim_cache_files_impl(dir, caches, num_caches, complete,
+                                    include_orphans, incomplete_floor_s,
+                                    on_removed, user_data);
+  });
 }
 
 // ---------------------------------------------------------------------------

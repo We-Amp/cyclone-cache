@@ -15,6 +15,7 @@
 #include "cyclone/error.hpp"
 #include "cyclone/handle.hpp"
 #include "cyclone/key.hpp"
+#include "cyclone/reclaim.hpp"
 #include "cyclone/task.hpp"
 
 namespace cyclone {
@@ -22,6 +23,25 @@ namespace cyclone {
 class Volume;
 class PluginManager;
 class OptimizationEngine;
+
+// Directory statistics of one storage tier (see CacheStats::default_tier and
+// CacheStats::small_tier).
+struct TierStats {
+  // Directory entries currently held by the tier's volumes (the tier's share
+  // of CacheStats::current_entries).  Covers all processes in multi-process
+  // mode: the count lives in the shared directory.
+  uint64_t entries = 0;
+  // Entries evicted because a bucket was full (bucket_full_evictions) or
+  // full with a colliding tag (tag_collision_evictions); the same events as
+  // the CacheStats fields of those names.  In multi-process (mmap-directory)
+  // mode these are CUMULATIVE ACROSS PROCESSES: every writer adds to
+  // counters in the shared directory, so they count since the volume was
+  // created or last reset, whichever process evicted.  Otherwise process-local.
+  // A rising bucket_full_evictions means the tier runs out of directory entries
+  // before it runs out of space.
+  uint64_t bucket_full_evictions = 0;
+  uint64_t tag_collision_evictions = 0;
+};
 
 struct CacheStats {
   uint64_t ram_cache_hits = 0;
@@ -301,6 +321,24 @@ struct CacheStats {
   //     device held them back.
   uint64_t write_behind_ranges = 0;
   uint64_t write_behind_us = 0;
+
+  // Per-tier directory statistics (appended at the tail).  default_tier
+  // sums the default volumes, small_tier the small-object volume (all zero
+  // when the small tier is off).  Mirrored in CycloneCacheStats as
+  // default_tier_* and small_tier_*.
+  TierStats default_tier;
+  TierStats small_tier;
+
+  // Bytes of old cache files this cache removed (CacheConfig::reclaim_policy
+  // at start(), and reclaim_cache_files() calls that named it first in the
+  // live set).  Mirrored in CycloneCacheStats.
+  uint64_t reclaimed_bytes = 0;
+  // Volume opens that went ahead without the cross-process lifetime lock
+  // because the lock call kept failing with an error that does not prove the
+  // filesystem lacks locks (for example ENOLCK), after start() retried.  Such
+  // an open works as before, but a peer cannot see it.  Expected 0.
+  // Mirrored in CycloneCacheStats.
+  uint64_t lock_degraded_opens = 0;
 };
 
 // Thread-safe counters for stats updated from background threads (hit tracker).
@@ -519,6 +557,7 @@ class Cache {
 
  private:
   friend class OptimizationEngine;
+  friend struct ReclaimAccess;
 
   [[nodiscard]] std::expected<
       std::pair<std::shared_lock<std::shared_mutex>, Volume *>, CacheError>

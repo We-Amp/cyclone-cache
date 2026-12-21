@@ -124,6 +124,10 @@ function(cyclone_configure_library target)
     PUBLIC
       Threads::Threads
   )
+  if(WIN32)
+    # File owner queries (removing old cache files).
+    target_link_libraries(${target} PRIVATE advapi32)
+  endif()
 
   if(CYCLONE_USE_BUNDLED_SHA256)
     target_compile_definitions(${target} PRIVATE CYCLONE_USE_BUNDLED_SHA256)
@@ -171,6 +175,7 @@ if(CYCLONE_BUILD_TESTS)
 
   add_executable(cyclone-tests
     tests/unit/test_key.cpp
+    tests/unit/test_volume_routing.cpp
     tests/unit/test_directory.cpp
     tests/unit/test_document.cpp
     tests/unit/test_crc32c.cpp
@@ -208,6 +213,7 @@ if(CYCLONE_BUILD_TESTS)
     tests/integration/test_header_rmw_races.cpp
     tests/integration/test_power_loss.cpp
     tests/integration/test_small_tier.cpp
+    tests/integration/test_directory_capacity.cpp
     tests/integration/test_wrap_telemetry.cpp
     tests/integration/test_lease_pinning.cpp
     tests/integration/test_tag_collision.cpp
@@ -221,6 +227,7 @@ if(CYCLONE_BUILD_TESTS)
     tests/integration/test_fingerprint_filenames.cpp
     tests/unit/test_inode_revalidation.cpp
     tests/integration/test_gc_superseded.cpp
+    tests/integration/test_reclaim.cpp
     tests/integration/test_max_object_size.cpp
     tests/integration/test_write_handle_volume_lifetime.cpp
     tests/integration/test_reset_gate_spawn.cpp

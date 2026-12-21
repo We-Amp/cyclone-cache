@@ -319,6 +319,7 @@ class WriterLiveness {
 /// │ Retention region (v2, 8-byte aligned)  │
 /// │   - exposure generation G (8 bytes)    │
 /// │   - 64 per-chunk borrow slots (u32)    │
+/// │   - shared eviction counters (v3, u64) │
 /// └────────────────────────────────────────┘
 /// ```
 /// The retention region lives in what used to be slack between the entries
@@ -344,7 +345,10 @@ class MmapDirectory {
   // into the fingerprinted filename (fingerprint_cache_path), and a v2
   // opener never init()s over a v1 directory unless it holds the exclusive
   // lifetime lock (Volume::open_locked).
-  static constexpr uint16_t kVersion = 2;
+  // Version 3 (volume format 10): the directory size follows the stripe
+  // (directory_buckets_for) and the retention region ends with the
+  // cross-process eviction counters (RetentionRegion::shared_*).
+  static constexpr uint16_t kVersion = 3;
 
   // Wrap retention: the maximum number of frontier chunks per stripe (N in
   // doc/design/wrap-retention.md) and therefore of per-chunk borrow slots.
@@ -360,9 +364,19 @@ class MmapDirectory {
     // (borrow_slot helpers).  Chunk c counts every live borrow, from ANY
     // process, of a document whose first byte lies in chunk c.
     uint32_t chunk_borrows[kMaxChunks];
+    // Directory entries evicted by inserts into this stripe, counted by
+    // every process that writes it (v3; relaxed adds through
+    // std::atomic_ref).  The per-tier CacheStats sum them, so in
+    // multi-process mode they are the whole cache's numbers, not one
+    // process's.  Monotonic for the life of the volume file; init() zeroes
+    // them.
+    uint64_t shared_bucket_full_evictions;
+    uint64_t shared_tag_collision_evictions;
   };
-  static_assert(sizeof(RetentionRegion) == 264,
-                "RetentionRegion is on-disk format (G + 64 x u32)");
+  static_assert(sizeof(RetentionRegion) == 280,
+                "RetentionRegion is on-disk format (G + 64 x u32 + 2 x u64)");
+  static_assert(offsetof(RetentionRegion, shared_bucket_full_evictions) == 264,
+                "shared counters follow the chunk slots");
   static_assert(offsetof(RetentionRegion, chunk_borrows) == 8,
                 "chunk slots follow G");
 
@@ -753,6 +767,14 @@ class MmapDirectory {
   /// each nonzero slot), so one ceiling episode clears leaked counts in all
   /// chunks.  Returns true when any outstanding state was cleared.
   bool chunk_borrows_force_reset_all();
+
+  /// Cross-process eviction counters of this stripe (RetentionRegion
+  /// shared_*): relaxed adds by the evicting writer, relaxed loads by
+  /// stats().  0 / no-op on an invalid directory.
+  void count_bucket_full_eviction();
+  void count_tag_collision_eviction();
+  [[nodiscard]] uint64_t shared_bucket_full_evictions() const;
+  [[nodiscard]] uint64_t shared_tag_collision_evictions() const;
 
   /// Exposure generation G (seq_cst load); 0 on an invalid directory.
   [[nodiscard]] uint64_t exposure_gen() const;

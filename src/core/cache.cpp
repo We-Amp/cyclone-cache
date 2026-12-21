@@ -8,16 +8,23 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
+#include <exception>
 #include <functional>
+#include <iterator>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <shared_mutex>
+#include <string>
 #include <thread>
+#include <vector>
 
 #ifndef _WIN32
 #include <unistd.h>  // getpid() for fork-safety detection in stop()
 #endif
 
+#include "../io/win_path.hpp"
 #include "../optimization/optimization_engine.hpp"
 #include "../ram_cache/ram_cache.hpp"
 #include "cyclone/detail/expected_compat.hpp"
@@ -264,6 +271,11 @@ struct Cache::Impl {
   // the small volume must never participate in default routing, otherwise a
   // fraction of untagged keys would land in (and churn) the small tier.
   std::vector<Volume *> default_volumes;
+  // Size-weighted routing table over default_volumes, rebuilt by start()
+  // once every volume is open (an unsized volume learns its size there):
+  // route_cum_bytes[i] is the stripe bytes of default volumes 0..i.  Fixed
+  // while running (add_volume() is Busy then).  See select_volume().
+  std::vector<uint64_t> route_cum_bytes;
   // The dedicated Tier::kSmall volume; nullptr = small tier disabled (kSmall
   // operations then fall back to default routing).
   Volume *small_volume = nullptr;
@@ -339,6 +351,42 @@ struct Cache::Impl {
   CacheStats stats;
   AtomicFlushStats
       flush_stats;  // Thread-safe counters for hit tracker callbacks
+  // CacheStats fields of the same names.  Atomic: reclaim_cache_files() adds
+  // to the first through a const Cache.
+  std::atomic<uint64_t> reclaimed_bytes{0};
+  std::atomic<uint64_t> lock_degraded_opens{0};
+
+  // The open volumes as reclaim_directory() takes them; nullopt when the
+  // file of one is not known, in which case nothing may be removed.  The
+  // caller holds the gate.
+  [[nodiscard]] std::optional<std::vector<ReclaimLiveVolume>>
+  reclaim_live_volumes() const {
+    std::vector<ReclaimLiveVolume> live;
+    live.reserve(volumes.size());
+    for (size_t i = 0; i < volumes.size(); ++i) {
+      const Volume &volume = *volumes[i];
+      if (!volume.is_open()) {
+        return std::nullopt;
+      }
+      ReclaimLiveVolume entry;
+      entry.configured_path = volume_files[i].configured_path;
+      entry.file_path = volume_files[i].file_path;
+      entry.tier = volume_files[i].tier;
+      entry.lock_degraded = volume.lock_degraded_open();
+      if (volume.config().owner) {
+        entry.owner_uid = volume.config().owner->uid;
+      }
+#ifndef _WIN32
+      const auto identity = volume.backing_identity();
+      if (!identity) {
+        return std::nullopt;
+      }
+      entry.identity = *identity;
+#endif
+      live.push_back(std::move(entry));
+    }
+    return live;
+  }
 };
 
 Cache::Cache() : _impl(std::make_unique<Impl>()) {
@@ -402,9 +450,16 @@ struct SmallTierSizes {
 //
 // Rules:
 //   - percent is clamped to [1, 50].
-//   - The small volume gets at least min_stripes stripes of kMinStripeSize
-//     (plus the volume header).  min_stripes is 1, except in multi-process
-//     mode where it is total_processes: stripe i is writable only by process
+//   - The small volume is sized in WHOLE stripes: k stripes of
+//     kMinStripeSize plus the volume header, with k the configured share
+//     rounded to the nearest stripe count.  Its explicit-stripe geometry
+//     (compute_stripe_geometry in volume.cpp) rounds the stripe count down,
+//     leaving any tail unused, so sizing it to anything but a whole number of
+//     stripes plus the header wasted up to one stripe of configured space.
+//     The default volume takes the rest on the auto geometry, which tiles it
+//     with no tail.
+//   - k is at least min_stripes: 1, except in multi-process mode where it is
+//     total_processes: stripe i is writable only by process
 //     i % total_processes, so a small volume with fewer stripes than
 //     processes would leave some processes permanently unable to write
 //     small-tier entries (their writes would all be rejected NotOwned and
@@ -413,7 +468,8 @@ struct SmallTierSizes {
 //     total_processes restores exactly the default tier's per-process write
 //     ownership model; the cost is a larger small-volume floor.
 //   - The remainder must leave the default volume at least one
-//     kMinStripeSize stripe; otherwise the tier is disabled.
+//     kMinStripeSize stripe: k shrinks toward min_stripes until it does, and
+//     the tier is disabled when even min_stripes does not fit.
 std::optional<SmallTierSizes> compute_small_tier_sizes(
     size_t total_size, uint32_t percent, const MultiProcessConfig &mp_config) {
   if (percent == 0 || total_size == 0) {
@@ -423,16 +479,63 @@ std::optional<SmallTierSizes> compute_small_tier_sizes(
 
   const size_t min_stripes =
       mp_config.enabled ? std::max<size_t>(mp_config.total_processes, 1) : 1;
-  const size_t small_floor = min_stripes * kMinStripeSize + VolumeHeader::kSize;
   const size_t default_floor = kMinStripeSize + VolumeHeader::kSize;
 
   // total_size / 100 first to avoid overflow on very large totals.
-  const size_t small_size = std::max(total_size / 100 * pct, small_floor);
-
-  if (total_size < small_size + default_floor) {
+  const size_t share = total_size / 100 * pct;
+  size_t stripes =
+      std::max((share + kMinStripeSize / 2) / kMinStripeSize, min_stripes);
+  const auto small_size = [&] {
+    return stripes * kMinStripeSize + VolumeHeader::kSize;
+  };
+  while (stripes > min_stripes && (total_size < small_size() ||
+                                   total_size - small_size() < default_floor)) {
+    --stripes;
+  }
+  if (total_size < small_size() || total_size - small_size() < default_floor) {
     return std::nullopt;  // Too small to host both tiers — disable gracefully.
   }
-  return SmallTierSizes{total_size - small_size, small_size};
+  return SmallTierSizes{total_size - small_size(), small_size()};
+}
+
+// Opens a volume for Cache::start().  A failure another process causes for a
+// moment (Volume::OpenRetry) is retried; every other one, above all a reset
+// refused for a live peer, is returned at once.  The last attempt accepts an
+// open without the lifetime lock when the lock call keeps failing with an
+// error that proves nothing: a cache without it is better than no cache.
+constexpr int kOpenRetries = 5;
+constexpr std::chrono::milliseconds kOpenRetryDelay{20};
+
+std::expected<void, CacheError> open_with_retries(Volume &volume) {
+  for (int left = kOpenRetries;; --left) {
+    volume.set_unlocked_open_on_ambiguous_lock(left == 0);
+    auto result = volume.open();
+    if (result || left == 0 ||
+        volume.last_open_retry() == Volume::OpenRetry::kNone) {
+      return result;
+    }
+    std::this_thread::sleep_for(kOpenRetryDelay);
+  }
+}
+
+const char *reclaim_class_name(ReclaimClass cls) {
+  switch (cls) {
+    case ReclaimClass::kSupersededFormat:
+      return "other cache file format";
+    case ReclaimClass::kLegacy:
+      return "legacy file name";
+    case ReclaimClass::kOrphan:
+      return "no longer used";
+  }
+  return "unknown";
+}
+
+uint64_t total_bytes(const std::vector<ReclaimedFile> &files) {
+  uint64_t bytes = 0;
+  for (const ReclaimedFile &file : files) {
+    bytes += file.bytes;
+  }
+  return bytes;
 }
 
 }  // namespace
@@ -522,7 +625,7 @@ std::expected<void, CacheError> Cache::add_volume_locked(
   // mmap'd on-disk directory.
   vol_config.path = fingerprint_cache_path(
       vol_config.path, vol_config.size, vol_config.stripe_size,
-      _impl->config.multi_process_config.enabled);
+      _impl->config.multi_process_config.enabled, vol_config.tier);
   vol_config.verify_checksum_on_read = _impl->config.verify_checksum_on_read;
   // Large-document readahead threshold: configured on CacheConfig, applied
   // by the volume's disk read path (see VolumeConfig::readahead_min_bytes).
@@ -639,13 +742,27 @@ std::expected<void, CacheError> Cache::start() {
     return make_unexpected(CacheError::InvalidConfiguration);
   }
 
+  // Two ways to ask for old files to be removed, with different rules.
+  if (_impl->config.gc_superseded_on_start &&
+      _impl->config.reclaim_policy != ReclaimPolicy::kOff) {
+    return make_unexpected(CacheError::InvalidConfiguration);
+  }
+
   for (auto &volume : _impl->volumes) {
-    auto result = volume->open();
+    auto result = open_with_retries(*volume);
     if (!result) {
       for (auto &v : _impl->volumes) {
         v->close();
       }
       return result;
+    }
+    if (volume->lock_degraded_open()) {
+      _impl->lock_degraded_opens.fetch_add(1, std::memory_order_relaxed);
+      std::fprintf(stderr,
+                   "cyclone: opened volume %s without its lifetime lock: the "
+                   "lock call keeps failing; other processes cannot see that "
+                   "the file is in use\n",
+                   volume->config().path.c_str());
     }
   }
 
@@ -666,6 +783,42 @@ std::expected<void, CacheError> Cache::start() {
     gc_superseded_volumes(live);
   }
 #endif
+
+  // CacheConfig::reclaim_policy, at the same point and for the same reason:
+  // every volume is open and locked.  Never orphans: another cache may be
+  // about to open its file in this directory.
+  if (_impl->config.reclaim_policy == ReclaimPolicy::kSuperseded) {
+    if (const auto live = _impl->reclaim_live_volumes()) {
+      std::set<std::string> dirs;
+      for (const ReclaimLiveVolume &volume : *live) {
+        const std::string dir =
+            path_to_utf8(utf8_to_path(volume.configured_path).parent_path());
+        dirs.insert(dir.empty() ? "." : dir);
+      }
+      for (const std::string &dir : dirs) {
+        const auto removed =
+            reclaim_directory(dir, *live, /*complete=*/false, ReclaimOptions{});
+        for (const ReclaimedFile &file : removed) {
+          std::fprintf(
+              stderr, "cyclone: removed old cache file %s (%llu bytes, %s)\n",
+              file.path.c_str(), static_cast<unsigned long long>(file.bytes),
+              reclaim_class_name(file.cls));
+        }
+        _impl->reclaimed_bytes.fetch_add(total_bytes(removed),
+                                         std::memory_order_relaxed);
+      }
+    }
+  }
+
+  // Size-weighted default routing (select_volume): every volume is open
+  // here, so an unsized one has its size.
+  _impl->route_cum_bytes.clear();
+  _impl->route_cum_bytes.reserve(_impl->default_volumes.size());
+  uint64_t cum_bytes = 0;
+  for (const Volume *volume : _impl->default_volumes) {
+    cum_bytes += volume->stripe_bytes();
+    _impl->route_cum_bytes.push_back(cum_bytes);
+  }
 
   // (re)build the read-handle anchors — every open() above may
   // have created a fresh MappedFile, so anchors from a previous
@@ -721,6 +874,9 @@ std::expected<void, CacheError> Cache::start() {
           // small tier (see add_volume_locked), and the tracker keyspace has
           // no tier dimension — resolving against the small volume could
           // misattribute a default-tier delta to a same-key small entry.
+          // The first volume that has the key takes the delta.  In a cache
+          // with several volumes that can be a stale copy, written before
+          // keys were routed by size, until it ages out.
           for (auto *volume : impl->default_volumes) {
             auto result = volume->update_hit_count_sync(
                 key, alternate_id, hit_delta, last_access_ms);
@@ -954,17 +1110,33 @@ bool Cache::is_running() const { return _impl->running; }
 // keys hash-route over the default-role volumes only — the small volume
 // never participates in default hash routing.  The fallback lets integrators
 // pass a tier unconditionally regardless of configuration.
+//
+// Default routing is weighted by size and independent of the stripe choice:
+// the volume comes from route_hash() (a mix of the whole digest), the stripe
+// inside it from segment_hash() (digest bytes 0..3).  Routing both on
+// segment_hash() modulo a count let a volume reach only
+// 1/gcd(volumes, stripes) of its stripes.  The hash is mapped onto the total
+// stripe bytes and the key goes to the first volume whose cumulative stripe
+// bytes exceed that point, so each volume takes a share of keys equal to its
+// share of the space.  Every process sharing the files must therefore add
+// the same volumes, in the same order, with the same sizes.  A single default
+// volume, which is what the C API creates, skips all of it.
 static Volume *select_volume(const std::vector<Volume *> &default_volumes,
+                             const std::vector<uint64_t> &route_cum_bytes,
                              Volume *small_volume, const CacheKey &key,
                              Tier tier) {
   if (tier == Tier::kSmall && small_volume != nullptr) {
     return small_volume;
   }
-  if (default_volumes.empty()) {
-    return nullptr;
+  if (default_volumes.size() <= 1) {
+    return default_volumes.empty() ? nullptr : default_volumes.front();
   }
-  uint32_t idx = key.segment_hash() % default_volumes.size();
-  return default_volumes[idx];
+  if (route_cum_bytes.size() != default_volumes.size() ||
+      route_cum_bytes.back() == 0) {
+    return default_volumes.front();  // not started (callers check running)
+  }
+  return default_volumes[route_default_volume(key.route_hash(),
+                                              route_cum_bytes)];
 }
 
 // Acquire shared lock, verify running, select volume — common guard for all
@@ -982,8 +1154,8 @@ Cache::lock_and_select(const CacheKey &key, Tier tier) const {
   if (!_impl->running || _impl->stopping) {
     return make_unexpected(CacheError::NotInitialized);
   }
-  Volume *volume =
-      select_volume(_impl->default_volumes, _impl->small_volume, key, tier);
+  Volume *volume = select_volume(_impl->default_volumes, _impl->route_cum_bytes,
+                                 _impl->small_volume, key, tier);
   if (volume == nullptr) {
     return make_unexpected(CacheError::NotInitialized);
   }
@@ -997,8 +1169,8 @@ Task<std::expected<ReadHandle, CacheError>> Cache::open_read(
     co_return make_unexpected(CacheError::NotInitialized);
   }
 
-  Volume *volume =
-      select_volume(_impl->default_volumes, _impl->small_volume, key, tier);
+  Volume *volume = select_volume(_impl->default_volumes, _impl->route_cum_bytes,
+                                 _impl->small_volume, key, tier);
   if (volume == nullptr) {
     co_return make_unexpected(CacheError::NotInitialized);
   }
@@ -1018,8 +1190,8 @@ Task<std::expected<WriteHandle, CacheError>> Cache::open_write(
     co_return make_unexpected(CacheError::NotInitialized);
   }
 
-  Volume *volume =
-      select_volume(_impl->default_volumes, _impl->small_volume, key, tier);
+  Volume *volume = select_volume(_impl->default_volumes, _impl->route_cum_bytes,
+                                 _impl->small_volume, key, tier);
   if (volume == nullptr) {
     co_return make_unexpected(CacheError::NotInitialized);
   }
@@ -1040,8 +1212,8 @@ Task<std::expected<void, CacheError>> Cache::remove(const CacheKey &key,
     co_return make_unexpected(CacheError::NotInitialized);
   }
 
-  Volume *volume =
-      select_volume(_impl->default_volumes, _impl->small_volume, key, tier);
+  Volume *volume = select_volume(_impl->default_volumes, _impl->route_cum_bytes,
+                                 _impl->small_volume, key, tier);
   if (volume == nullptr) {
     co_return make_unexpected(CacheError::NotInitialized);
   }
@@ -1056,8 +1228,8 @@ Task<std::expected<bool, CacheError>> Cache::exists(const CacheKey &key,
     co_return make_unexpected(CacheError::NotInitialized);
   }
 
-  Volume *volume =
-      select_volume(_impl->default_volumes, _impl->small_volume, key, tier);
+  Volume *volume = select_volume(_impl->default_volumes, _impl->route_cum_bytes,
+                                 _impl->small_volume, key, tier);
   if (volume == nullptr) {
     co_return make_unexpected(CacheError::NotInitialized);
   }
@@ -1182,8 +1354,8 @@ void Cache::evict_from_ram_cache(const CacheKey &key, AlternateId id,
   if (tier == Tier::kSmall && _impl->small_volume != nullptr) {
     return;
   }
-  Volume *volume =
-      select_volume(_impl->default_volumes, _impl->small_volume, key, tier);
+  Volume *volume = select_volume(_impl->default_volumes, _impl->route_cum_bytes,
+                                 _impl->small_volume, key, tier);
   if (volume != nullptr) {
     volume->evict_from_ram_cache(key, id);
   }
@@ -1217,6 +1389,11 @@ CacheStats Cache::stats() const {
       _impl->flush_stats.hit_flush_lock_contended.load(
           std::memory_order_relaxed);
 
+  result.reclaimed_bytes =
+      _impl->reclaimed_bytes.load(std::memory_order_relaxed);
+  result.lock_degraded_opens =
+      _impl->lock_degraded_opens.load(std::memory_order_relaxed);
+
   bool have_wrap = false;
   for (const auto &volume : _impl->volumes) {
     auto vs = volume->stats();
@@ -1228,6 +1405,12 @@ CacheStats Cache::stats() const {
     result.current_bytes += vs.bytes_used;
     result.stripe_count += vs.stripe_count;
     result.stripe_bytes += vs.stripe_bytes;
+    TierStats &tier = volume->config().tier == Tier::kSmall
+                          ? result.small_tier
+                          : result.default_tier;
+    tier.entries += vs.entry_count;
+    tier.bucket_full_evictions += vs.volume_bucket_full_evictions;
+    tier.tag_collision_evictions += vs.volume_tag_collision_evictions;
     result.evictions += vs.evictions;
     result.directory_syncs += vs.directory_syncs;
     result.fsyncs += vs.fsyncs;
@@ -1315,6 +1498,55 @@ void Cache::reset_stats() {
   _impl->flush_stats.hit_flush_fsyncs.store(0, std::memory_order_relaxed);
   _impl->flush_stats.hit_flush_lock_contended.store(0,
                                                     std::memory_order_relaxed);
+  _impl->reclaimed_bytes.store(0, std::memory_order_relaxed);
+  _impl->lock_degraded_opens.store(0, std::memory_order_relaxed);
+}
+
+// reclaim_cache_files()'s way into a Cache.
+struct ReclaimAccess {
+  // The files of a started cache; nullopt when they are not known.
+  static std::optional<std::vector<ReclaimLiveVolume>> live_volumes(
+      const Cache &cache) {
+    // Gate-free first: a forked child that stopped its inherited cache may
+    // not touch the gate (see Cache::stop()).
+    if (!cache._impl->running) {
+      return std::nullopt;
+    }
+    std::shared_lock lock(cache._impl->reader_gate());
+    if (!cache._impl->running) {
+      return std::nullopt;
+    }
+    return cache._impl->reclaim_live_volumes();
+  }
+  static void add_reclaimed(const Cache &cache, uint64_t bytes) {
+    cache._impl->reclaimed_bytes.fetch_add(bytes, std::memory_order_relaxed);
+  }
+};
+
+std::vector<ReclaimedFile> reclaim_cache_files(const std::string &dir,
+                                               const LiveSet &live,
+                                               const ReclaimOptions &options) {
+  std::vector<ReclaimLiveVolume> volumes;
+  try {
+    for (const Cache *cache : live.caches) {
+      if (cache == nullptr) {
+        return {};
+      }
+      auto files = ReclaimAccess::live_volumes(*cache);
+      if (!files) {
+        return {};  // a cache whose files are not known could lose one
+      }
+      volumes.insert(volumes.end(), std::make_move_iterator(files->begin()),
+                     std::make_move_iterator(files->end()));
+    }
+  } catch (const std::exception &) {
+    return {};
+  }
+  auto removed = reclaim_directory(dir, volumes, live.complete, options);
+  if (!live.caches.empty()) {
+    ReclaimAccess::add_reclaimed(*live.caches.front(), total_bytes(removed));
+  }
+  return removed;
 }
 
 const CacheConfig &Cache::config() const { return _impl->config; }

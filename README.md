@@ -17,7 +17,7 @@ It is a general-purpose blob store for anything keyed by a hash — HTTP
 responses and their content-negotiated variants, rendered pages, transcoded
 images, or the [KV-cache tensors of an LLM prefix](#kv-cache-for-llm-inference).
 
-**Status:** v0.1.0, pre-release. On-disk format v9. The API is not yet frozen;
+**Status:** v0.1.0, pre-release. On-disk format v10. The API is not yet frozen;
 pin a commit when you depend on it. The numbers below are from one machine
 (Apple M5 / macOS 27) unless they name another; expect different absolutes
 on Linux/NVMe.
@@ -597,6 +597,7 @@ struct CacheConfig {
   std::chrono::milliseconds directory_sync_interval{30000};  // multi-process durability cadence
   std::chrono::milliseconds read_lease_duration{5000};       // 0 disables leases
   std::chrono::milliseconds lease_wrap_ceiling{60000};
+  ReclaimPolicy reclaim_policy = ReclaimPolicy::kOff;  // kSuperseded: start() removes files of other formats
   bool         wrap_retention = true;             // keep the previous lap readable; false = flush (persisted per volume)
   MultiProcessConfig multi_process_config;        // enabled, process_index, total_processes
   OptimizationConfig optimization_config;         // background alternate generation; opt-in, embedder-driven
@@ -738,13 +739,21 @@ probes) is documented in [include/cyclone/cyclone_c.h](include/cyclone/cyclone_c
 
 ## On-disk format
 
-Format major **v9**. Each volume file starts with a 64-byte `VolumeHeader`
+Format major **v10**. Each volume file starts with a 64-byte `VolumeHeader`
 (magic `CYLN`, format version, creation time, size); a major-version mismatch
 resets the volume (or fails with `IncompatibleVersion` when
 `auto_reset_on_incompatible = false`), a minor mismatch is compatible. File
 names are fingerprinted with the format version and geometry
-(`cache-9-<hash>.dat`), so an upgrade starts a fresh file and leaves the old
-one on disk until `gc_superseded_on_start` (POSIX only) or you delete it.
+(`cache-10-<hash>.dat`), so an upgrade starts a fresh file and leaves the old
+one on disk until you delete it or have the cache do so:
+`CacheConfig::reclaim_policy = ReclaimPolicy::kSuperseded` removes files of
+other formats at `start()`, and `reclaim_cache_files()` also removes files left
+by a change of size (see "Removing Old Cache Files" in
+[doc/api-reference.md](doc/api-reference.md)).
+Each stripe's directory
+is sized from the stripe (four entries per bucket, one bucket per 2 KiB of
+stripe on the small-object tier and per 16 KiB on default volumes, at least
+16,384 buckets).
 
 Directory entry — 10 bytes, no key material:
 

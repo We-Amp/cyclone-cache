@@ -13,6 +13,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <shared_mutex>
 #include <span>
 #include <string>
@@ -33,6 +34,7 @@
 #include "cyclone/error.hpp"
 #include "cyclone/handle.hpp"
 #include "cyclone/key.hpp"
+#include "cyclone/reclaim.hpp"
 #include "cyclone/task.hpp"
 #include "directory.hpp"
 #include "document.hpp"
@@ -54,13 +56,14 @@ class RamCache;
 // per-volume floor.
 // LAYOUT-CONSTANT INVARIANT (fingerprint upgrade safety): kMinStripeSize,
 // kAutoStripeGranularity, kAutoStripeTarget and kStripeAlign (in volume.cpp),
-// kDirectoryEntriesPerSegment (in volume.cpp) and VolumeHeader::kSize all shape
-// the on-disk stripe/directory layout WITHOUT being visible to
-// VolumeHeader::kFormatVersionMajor.  fingerprint_cache_path()'s geohash mixes
-// only the format major plus the DERIVED geometry (num_stripes,
-// base_stripe_size, stripe_remainder); it cannot see these raw constants.  So
-// changing ANY of them silently produces a different on-disk layout under the
-// SAME fingerprint -- two incompatible layouts collide on one file and corrupt.
+// kMinDirectoryBuckets, kMaxDirectoryBuckets and directory_target_entry_bytes
+// (below) and VolumeHeader::kSize all shape the on-disk stripe/directory
+// layout WITHOUT being visible to VolumeHeader::kFormatVersionMajor.
+// fingerprint_cache_path()'s geohash mixes only the format major plus the
+// DERIVED geometry (num_stripes, base_stripe_size, stripe_remainder,
+// directory buckets); it cannot see these raw constants.  So changing ANY of
+// them silently produces a different on-disk layout under the SAME
+// fingerprint -- two incompatible layouts collide on one file and corrupt.
 // Therefore: changing any layout constant REQUIRES bumping kFormatVersionMajor.
 inline constexpr size_t kMinStripeSize =
     static_cast<const size_t>(128 * 1024 * 1024);  // 128MB
@@ -86,6 +89,38 @@ inline constexpr size_t kAutoStripeGranularity =
     static_cast<const size_t>(32 * 1024 * 1024);  // 32MB
 
 inline constexpr size_t kAutoStripeTarget = 16;
+
+// Directory capacity per stripe (format 10).  A stripe's directory has
+// buckets x Directory::kEntriesPerBucket (4) entries.  It used to be a fixed
+// 16,384 buckets (65,536 entries) whatever the stripe size, so a volume ran
+// out of entries before it ran out of space unless the mean entry was large
+// (2 KiB for a 128 MiB small-tier stripe).  The count now scales with the
+// stripe: buckets = clamp(ceil(base_stripe_size / (4 * T)),
+// kMinDirectoryBuckets, kMaxDirectoryBuckets), with T the target mean entry
+// size of the volume's tier.  A pure function of the geometry and the tier, so
+// every process derives the same count; it is mixed into the fingerprinted file
+// name and persisted in VolumeHeader::directory_buckets.  Every stripe of a
+// volume uses the base stripe size, so all directory spans are equal.
+inline constexpr size_t kMinDirectoryBuckets = 16 * 1024;
+inline constexpr size_t kMaxDirectoryBuckets = size_t{1} << 22U;
+// T: 512 bytes for the small-object tier, 4 KiB for default volumes.
+[[nodiscard]] constexpr size_t directory_target_entry_bytes(Tier tier) {
+  return tier == Tier::kSmall ? 512 : 4096;
+}
+[[nodiscard]] constexpr size_t directory_buckets_for(size_t base_stripe_size,
+                                                     Tier tier) {
+  const size_t per_bucket =
+      Directory::kEntriesPerBucket * directory_target_entry_bytes(tier);
+  const size_t wanted = (base_stripe_size + per_bucket - 1) / per_bucket;
+  return wanted < kMinDirectoryBuckets   ? kMinDirectoryBuckets
+         : wanted > kMaxDirectoryBuckets ? kMaxDirectoryBuckets
+                                         : wanted;
+}
+static_assert(directory_buckets_for(kMinStripeSize, Tier::kSmall) == 65536,
+              "a 128 MiB small-tier stripe holds 262,144 entries");
+static_assert(directory_buckets_for(64 * 1024 * 1024, Tier::kDefault) ==
+                  kMinDirectoryBuckets,
+              "a 1 GiB / 16-stripe default volume keeps the 16,384 floor");
 
 // Volume file header - stored at offset 0 of each cache file
 // Used for version compatibility detection and cache validation
@@ -138,7 +173,15 @@ struct VolumeHeader {
   //   rings behind exactly as v7 and v8 did: COLD CACHE on upgrade, and the
   //   superseded v8 file stays on disk until it is reclaimed
   //   (CacheConfig::gc_superseded_on_start, or a manual delete).
-  static constexpr uint16_t kFormatVersionMajor = 9;
+  // Version 10: the directory of each stripe is sized from the stripe
+  //   (directory_buckets_for: target mean entry 512 bytes on the small-object
+  //   tier, 4 KiB on default volumes) instead of a fixed 16,384 buckets, and
+  //   the mmap directory carries cross-process eviction counters
+  //   (MmapDirectory::kVersion 3).  A layout change: every stripe's data
+  //   offset can move.  directory_buckets below is authoritative and mixed
+  //   into the file name.  COLD CACHE on upgrade; the superseded v9 files
+  //   are removed by CacheConfig::reclaim_policy where it is enabled.
+  static constexpr uint16_t kFormatVersionMajor = 10;
   static constexpr uint16_t kFormatVersionMinor = 0;
 
   uint32_t magic = kMagic;
@@ -147,7 +190,8 @@ struct VolumeHeader {
   uint64_t creation_time = 0;  // Unix timestamp (seconds)
   uint64_t volume_size = 0;    // Configured volume size
   uint32_t directory_buckets =
-      0;                       // Number of directory buckets per stripe (v3+)
+      0;  // Directory buckets per stripe (v3+).  Authoritative since v10:
+          // an open whose derived count disagrees resets (multi-process).
   uint8_t mmap_directory = 0;  // 1 if using mmap'd directory (v3+)
   uint8_t reserved0[3] = {};   // pad so stripe_count is 8-byte aligned
   uint64_t stripe_count = 0;   // Persisted derived stripe count (v5+); 0 =
@@ -196,8 +240,12 @@ static_assert(
 // Cache::add_volume_locked.  Opt-in startup garbage-collection of the
 // SUPERSEDED files this leaves behind is available via gc_superseded_volumes
 // (below), gated on CacheConfig::gc_superseded_on_start (default off).
+//
+// `tier` selects the directory sizing (directory_buckets_for), which the
+// hash covers: the ".small" volume passes Tier::kSmall.
 std::string fingerprint_cache_path(const std::string &path, size_t size,
-                                   size_t stripe_size, bool mmap_directory);
+                                   size_t stripe_size, bool mmap_directory,
+                                   Tier tier = Tier::kDefault);
 
 // Resolution for the size < VolumeHeader::kSize (notably the size == 0
 // "open at on-disk size") mode, which has no derivable geometry to
@@ -233,6 +281,43 @@ bool stem_is_fingerprinted(const std::string &stem);
 // `cyclone-6-<new>` on base `cyclone`).  Parse mirrors stem_is_fingerprinted
 // (no <regex>).  Defined in volume.cpp.
 std::string fingerprint_base_stem(const std::string &stem);
+
+// The format major of a fingerprinted stem ("<base>-<M>-<16 hex>"), or
+// nullopt when `stem` is not fingerprinted or M does not fit 32 bits.
+std::optional<uint32_t> fingerprint_major(const std::string &stem);
+
+// Filesystems reclaim refuses (locks there are per client, so the lock proof
+// does not see a holder on another machine).  Linux statfs f_type magic, and
+// the BSD/macOS f_fstypename.
+bool reclaim_fs_magic_is_remote(uint64_t f_type);
+bool reclaim_fs_name_is_remote(const std::string &f_fstypename);
+
+// Reclaim's owner rule (POSIX): the file belongs to one of `owners`, or to
+// root when this process is root and the file has a valid volume header.
+bool reclaim_owner_allows(const std::set<uint32_t> &owners, uint32_t file_uid,
+                          uint32_t effective_uid, bool valid_header);
+
+// One volume whose file must stay, as reclaim_directory() sees it.
+struct ReclaimLiveVolume {
+  std::string configured_path;  // VolumeFileInfo::configured_path
+  std::string file_path;        // the on-disk (fingerprinted) path
+  Tier tier = Tier::kDefault;
+  std::optional<uint32_t> owner_uid;  // VolumeConfig::owner
+  bool lock_degraded = false;         // Volume::lock_degraded_open()
+#ifndef _WIN32
+  std::pair<dev_t, ino_t> identity{};  // of the open file
+#endif
+};
+
+// The body of reclaim_cache_files() (cyclone/reclaim.hpp) for one directory,
+// over plain data so it holds no Cache lock while it works.  `live` is every
+// volume of the live set (in any directory: the keep-set is global), empty
+// for a caller without one; the base names and legacy names come from those
+// in `dir`.  include_orphans and the floor are applied as documented there.
+// Defined in volume.cpp.
+std::vector<ReclaimedFile> reclaim_directory(
+    const std::string &dir, const std::vector<ReclaimLiveVolume> &live,
+    bool complete, const ReclaimOptions &options);
 
 #ifndef _WIN32
 // POSIX opener-side inode re-validation (Volume::open_locked defense-in-depth):
@@ -350,6 +435,21 @@ class FastDivU64 {
   uint64_t _d = 1;
   uint64_t _m = 0;
 };
+
+// Size-weighted default-volume routing (Cache's select_volume): the index of
+// the first volume whose cumulative stripe bytes exceed the point the key's
+// route_hash() maps to in [0, total).  `cum_bytes` holds the running sums of
+// the default volumes' stripe bytes, in add order; it must be non-empty with
+// a nonzero total.  Exposed for the routing tests.
+[[nodiscard]] inline size_t route_default_volume(
+    uint64_t route_hash, std::span<const uint64_t> cum_bytes) noexcept {
+  const uint64_t point = FastDivU64::mulhi(route_hash, cum_bytes.back());
+  size_t idx = 0;
+  while (cum_bytes[idx] <= point) {  // a handful of volumes: a linear scan
+    ++idx;
+  }
+  return idx;
+}
 
 // A reader's (or writer's) snapshot of one stripe -- Sigma in
 // doc/design/wrap-retention.md.  Loaded by Volume::snapshot(): the epoch
@@ -998,6 +1098,14 @@ struct VolumeStats {
   // the writer that evicts is the one that counts.
   uint64_t bucket_full_evictions = 0;
 
+  // The same two eviction counts for the WHOLE volume file: in
+  // multi-process (mmap-directory) mode the sum of the stripes' shared
+  // counters, which every writing process adds to, so they cover all
+  // processes since the file was created; otherwise equal to the
+  // process-local counts above.  The per-tier CacheStats report these.
+  uint64_t volume_tag_collision_evictions = 0;
+  uint64_t volume_bucket_full_evictions = 0;
+
   // --- Alternate-chain shadow bound (all PROCESS-LOCAL) ------------------
   //
   // Superseded same-id chain nodes spliced out by an alternate write, i.e.
@@ -1566,6 +1674,60 @@ class Volume : public std::enable_shared_from_this<Volume> {
   void close();
   bool is_open() const { return _fd >= 0; }
 
+  // Why the last open() failed, when the failure is one Cache::start()
+  // retries: a reclaimer (or another short-lived holder) can cause each of
+  // them for a moment.  kNone for every other failure, never retried; a
+  // reset refused for a live peer (CacheError::ResetRefusedLivePeer) is one
+  // of those.
+  enum class OpenRetry : uint8_t {
+    kNone,
+    kLockConflict,      // the shared lifetime lock met an exclusive holder
+    kInodeMismatch,     // the file at the path was replaced during the open
+    kAmbiguousLock,     // the lock call failed with an error that does not
+                        // prove the filesystem lacks locks (ENOLCK, ...)
+    kSharingViolation,  // Windows: another handle allows no sharing
+    kAccessDenied,      // Windows: access denied, which is also what an open
+                        // of a file being deleted gets until it is gone.  A
+                        // real permission error fails after the retries.
+  };
+  [[nodiscard]] OpenRetry last_open_retry() const { return _last_open_retry; }
+  // When set, an open whose shared lifetime lock fails with an ambiguous
+  // error goes ahead without the lock (as before that error was told apart)
+  // instead of failing, and lock_degraded_open() reports it.  Cache::start()
+  // sets it for the last attempt only.
+  void set_unlocked_open_on_ambiguous_lock(bool enable) {
+    _unlocked_open_on_ambiguous_lock = enable;
+  }
+  // The current open went ahead without the lifetime lock on an ambiguous
+  // error (see above).  Cleared on every open().
+  [[nodiscard]] bool lock_degraded_open() const { return _lock_degraded_open; }
+
+#ifdef CYCLONE_TEST_SEAMS
+  // TEST-SEAM BUILDS ONLY.  While s_shared_lock_failures_for_test is
+  // nonzero, each shared lifetime-lock acquire fails with errno
+  // s_shared_lock_errno_for_test (POSIX) and decrements it.
+  static inline std::atomic<int> s_shared_lock_failures_for_test{0};
+  static inline std::atomic<int> s_shared_lock_errno_for_test{0};
+  // Opens that hold a descriptor and are about to take the init lock.
+  static inline std::atomic<int> s_opens_at_init_lock_for_test{0};
+  // Called by reclaim_directory() for each file it has locked, before its
+  // checks (false) and again just before the unlink (true).
+  static inline std::atomic<void (*)(bool before_unlink, const char *name)>
+      s_reclaim_hook_for_test{nullptr};
+  // Nonzero: reclaim_directory() takes this as the directory's filesystem
+  // type (a statfs f_type magic) instead of asking the kernel.
+  static inline std::atomic<uint64_t> s_reclaim_fs_magic_for_test{0};
+#endif
+  // Sum of the stripe sizes of the open volume (0 when closed): the weight
+  // Cache gives this volume in its size-weighted key routing.
+  [[nodiscard]] uint64_t stripe_bytes() const noexcept {
+    uint64_t total = 0;
+    for (const auto &stripe : _stripes) {
+      total += stripe->size;
+    }
+    return total;
+  }
+
 #ifndef _WIN32
   // Live backing-file identity (POSIX): {st_dev, st_ino} from fstat(_fd), or
   // nullopt when _fd < 0 or fstat fails.  The superseded-file GC builds its
@@ -1795,6 +1957,12 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // fell back to the historical ungated behaviour.  Surfaced via stats(); see
   // VolumeStats::reset_gate_degraded.  A GAUGE: cleared on every open().
   std::atomic<bool> _reset_gate_degraded{false};
+  // See last_open_retry() / set_unlocked_open_on_ambiguous_lock() /
+  // lock_degraded_open().  Written by open() only (Cache::start() holds the
+  // gate exclusively).
+  OpenRetry _last_open_retry = OpenRetry::kNone;
+  bool _unlocked_open_on_ambiguous_lock = false;
+  bool _lock_degraded_open = false;
   // See VolumeStats::whole_file_map_failed.  A GAUGE: cleared on every open().
   std::atomic<bool> _whole_file_map_failed{false};
   // Monotonic COUNTERS of resets that actually wiped data, split by the gate
@@ -2586,6 +2754,10 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // Set stripe.chunks / chunk_size from the stripe's data area and this
   // volume's mode (flush: N = 1, Q = A).  Requires data_offset.
   void configure_frontier(Stripe &stripe) const;
+  // Count a commit's directory evictions: the process-local counters, and
+  // the stripe's shared counters when it has an mmap directory.
+  void count_evictions(Stripe *stripe, bool collision_evicted,
+                       bool bucket_full_evicted);
   // True iff some stripe's on-disk mmap directory carries our magic but a
   // different MmapDirectory::kVersion (pread through _fd; no mapping).
   [[nodiscard]] bool has_foreign_directory_version() const;

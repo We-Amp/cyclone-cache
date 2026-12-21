@@ -2301,6 +2301,38 @@ bool MmapDirectory::chunk_borrows_force_reset_all() {
   return any;
 }
 
+void MmapDirectory::count_bucket_full_eviction() {
+  if (_retention != nullptr) {
+    std::atomic_ref<uint64_t>(_retention->shared_bucket_full_evictions)
+        .fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+void MmapDirectory::count_tag_collision_eviction() {
+  if (_retention != nullptr) {
+    std::atomic_ref<uint64_t>(_retention->shared_tag_collision_evictions)
+        .fetch_add(1, std::memory_order_relaxed);
+  }
+}
+
+uint64_t MmapDirectory::shared_bucket_full_evictions() const {
+  if (_retention == nullptr) {
+    return 0;
+  }
+  return std::atomic_ref<uint64_t>(
+             const_cast<uint64_t &>(_retention->shared_bucket_full_evictions))
+      .load(std::memory_order_relaxed);
+}
+
+uint64_t MmapDirectory::shared_tag_collision_evictions() const {
+  if (_retention == nullptr) {
+    return 0;
+  }
+  return std::atomic_ref<uint64_t>(
+             const_cast<uint64_t &>(_retention->shared_tag_collision_evictions))
+      .load(std::memory_order_relaxed);
+}
+
 uint64_t MmapDirectory::exposure_gen() const {
   if (_retention == nullptr) {
     return 0;

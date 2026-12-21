@@ -237,6 +237,11 @@ struct CacheStats {
     // for the whole seqlock wait budget (process-local; expected 0; see
     // "Busy lookups" below)
     uint64_t directory_read_timeouts;
+
+    // Old cache files (see "Removing Old Cache Files" below)
+    uint64_t reclaimed_bytes;      // Bytes of old files removed
+    uint64_t lock_degraded_opens;  // Opens without the lifetime lock;
+                                   // expected 0
 };
 ```
 
@@ -319,7 +324,12 @@ are being deferred for those readers. The reset-gate fields report whether
 an incompatible open could reset a volume under a live peer:
 `volumes_with_degraded_reset_gate` is nonzero only on a filesystem without
 working byte-range locks, and `resets_under_degraded_gate` counts resets
-that ran without the gate and should stay 0.
+that ran without the gate and should stay 0. `lock_degraded_opens` counts
+volumes `start()` opened without the lifetime lock because the lock call kept
+failing with an error that does not prove the filesystem lacks locks (for
+example `ENOLCK`, from an NFS client without a lock daemon). `start()` retries
+such an open for about 100 ms first. The cache works, but other processes
+cannot see that it uses the file.
 
 `readahead_hints_issued` counts the large-document readahead hints the disk
 read path actually issued (see ["Large-Document
@@ -429,6 +439,14 @@ uint32_t segment_hash() const;
 ```
 
 Returns hash for stripe/segment selection.
+
+```cpp
+uint64_t route_hash() const;
+```
+
+Returns the hash a cache with several default volumes routes on: a 64-bit mix
+of the whole digest, independent of `segment_hash()`. Routing is weighted by
+each volume's size.
 
 ```cpp
 uint32_t bucket_hash() const;
@@ -699,6 +717,10 @@ struct CacheConfig {
     // See "Alternate-Chain Depth Bound" below.
     bool unlink_superseded_alternates = true;
 
+    // Old cache files start() removes (default: kOff = none).
+    // See "Removing Old Cache Files" below.
+    ReclaimPolicy reclaim_policy = ReclaimPolicy::kOff;
+
     // Eviction mode (default: true = retention; false = flush).  Persisted
     // per volume at creation.  See "Wrap Retention" below.
     bool wrap_retention = true;
@@ -871,11 +893,87 @@ still succeeds, the superseded node stays linked, and
 **Upgrade note.** This bound shipped with an on-disk format major bump, so a
 cache written by an older binary is not reused: the new binary resolves to a
 different volume filename and starts on a **cold cache**. The old file is left
-on disk. Reclaim it with `CacheConfig::gc_superseded_on_start` (POSIX only,
-and only when the cache directory is owned exclusively by this cache) or by
-deleting it manually. On a cache directory sized for exactly one volume,
+on disk. Remove it with `CacheConfig::reclaim_policy` (see "Removing Old Cache
+Files" below) or by deleting it manually. On a cache directory sized for exactly one volume,
 delete the old file **before** starting the new binary — the new volume is
-extended to its full configured size during `start()`, ahead of any GC.
+extended to its full configured size during `start()`, ahead of any removal.
+
+### Removing Old Cache Files
+
+The name of a cache file carries its format and geometry
+(`cyclone-10-<hash>.dat` for a configured `cyclone.dat`). A new format or
+another size therefore starts a new file, and the old one stays on disk until
+something removes it. Nothing is removed by default.
+
+| File | Example | Removed by |
+|------|---------|------------|
+| Another format, older **or newer** | `cyclone-9-<hash>.dat` | `reclaim_policy`, `reclaim_cache_files()` |
+| Legacy name without a fingerprint, also when empty | `cyclone.dat`, `cyclone.dat.small` | `reclaim_policy`, `reclaim_cache_files()` |
+| Orphan: this format, another size or directory mode | `cyclone-10-<other hash>.dat` | `reclaim_cache_files()` with `include_orphans` |
+| Anything else | | never |
+
+```cpp
+// At start(), in the directory of each of this cache's volumes.
+config.set_reclaim_policy(cyclone::ReclaimPolicy::kSuperseded);
+
+// Once every cache that uses the directory is started: orphans too.
+cyclone::LiveSet live;
+live.caches = {cache_a.get(), cache_b.get()};
+live.complete = true;  // no other cache, here or in another process
+cyclone::ReclaimOptions options;
+options.include_orphans = true;
+for (const auto& file : cyclone::reclaim_cache_files(dir, live, options)) {
+  // file.path, file.bytes, file.cls
+}
+```
+
+A file is a candidate only by name: it must have the base name and extension
+of a volume of the live set in that directory (or of an entry in
+`ReclaimOptions::extra_base_stems`). It is then removed only if all of this
+holds, and silently kept otherwise:
+
+- The directory is on a local filesystem. On network and shared filesystems
+  (NFS, SMB, 9p, FUSE, Ceph, AFS, GFS2, OCFS2, a remote Windows drive) locks do
+  not show a holder on another machine, so nothing is removed there.
+- No process has the file open or is opening it. The check stays in force
+  until the file is gone.
+- It is a plain file with a single link, owned by the volume's owner
+  (`VolumeConfig::owner`, else the calling user). A process running as root
+  also removes a root-owned file with a valid volume header, left by an
+  earlier run as root.
+- It starts with a volume header; under the legacy name it may be empty.
+- For an orphan with `LiveSet::complete` false: it has not been written for
+  `ReclaimOptions::incomplete_floor` (24 h). On Windows, where a file's write
+  time does not follow mapped writes, such an orphan is always kept.
+
+Things to know:
+
+- **Only for a directory this cache has to itself.** Two servers that use one
+  directory with different sizes see each other's file as an orphan (or, with
+  different library versions, as another format) while the other is stopped.
+  Give each its own path.
+- **A rollback starts cold.** With the policy on, the older version removes the
+  newer version's files as well.
+- **An overlapping restart keeps the old file.** While old worker processes
+  still serve from it, it is held; the next start after they exit removes it.
+- A failure to remove a file never fails `start()`. `start()` prints one line
+  per removed file on stderr; `reclaim_cache_files()` returns the list.
+  `CacheStats::reclaimed_bytes` has the total.
+- Every cache in a `LiveSet` must be started, otherwise nothing is removed.
+  While one of them has a volume open without its lifetime lock
+  (`lock_degraded_opens`), orphans are kept.
+- **After the small-object tier is switched off**, its old files stay until
+  `reclaim_cache_files()` is called with their base name (`cyclone.dat.small`)
+  in `extra_base_stems`; those of the current format also need
+  `include_orphans`.
+- **An older library version may fail to start once** when it starts in the same
+  directory at the moment its file is being checked. No data is lost, and the
+  next start succeeds.
+
+`gc_superseded_on_start` is **deprecated** and keeps its old behaviour: POSIX
+only, every unheld fingerprinted file with the base name (orphans included)
+older than 60 s, never the legacy file. Setting it together with
+`reclaim_policy` fails `start()` with `InvalidConfiguration`.
 
 ### Wrap Retention
 
@@ -1605,6 +1703,17 @@ CycloneError cyclone_cache_exists(CycloneCacheHandle *cache,
 // Get statistics
 CycloneError cyclone_cache_stats(CycloneCacheHandle *cache,
                                  CycloneCacheStats *out);
+
+// Remove old cache files (see "Removing Old Cache Files").  Create also
+// starts the cache, so this call applies the policy: one pass per call.
+CycloneError cyclone_cache_set_reclaim_policy(CycloneCacheHandle *cache,
+                                              CycloneReclaimPolicy policy);
+
+// The C form of reclaim_cache_files(); on_removed may be NULL
+CycloneError cyclone_reclaim_cache_files(
+    const char *dir, CycloneCacheHandle *const *caches, size_t num_caches,
+    int complete, int include_orphans, uint64_t incomplete_floor_s,
+    CycloneReclaimCallback on_removed, void *user_data);
 ```
 
 ### Miss Callback Hook

@@ -227,8 +227,8 @@ bool write_entry(Cache &cache, const std::string &key_str,
   return wh->close_sync().has_value();
 }
 
-// In-memory Directory bucket count: kDirectoryEntriesPerSegment in
-// src/core/volume.cpp (~line 149).  Not exported; mirrored here so tests
+// In-memory Directory bucket count: kMinDirectoryBuckets in
+// src/core/volume.hpp, for the small volumes used here.  Mirrored here so tests
 // can pick flood keys whose bucket differs from a victim's — the
 // structural guarantee that the victim's DirEntry survives untouched.  If
 // the constant changes upstream, bucket disjointness silently degrades to

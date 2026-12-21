@@ -12,6 +12,7 @@
 #include <cstring>
 #include <filesystem>
 #include <latch>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -22,8 +23,10 @@
 #endif
 
 #include "c_api/c_error_map.hpp"
+#include "cyclone/cache.hpp"
 #include "cyclone/config.hpp"
 #include "cyclone/cyclone_c.h"
+#include "cyclone/key.hpp"
 #include "support/temp_cache.hpp"
 
 // =============================================================================
@@ -779,6 +782,79 @@ TEST_CASE("C API: Stats retrieval", "[c_api]") {
   // so verify current_entries instead which reflects actual stored data.
   REQUIRE(stats.current_entries > 0);
 
+  cyclone_cache_destroy(cache);
+}
+
+TEST_CASE("C API: the per-tier statistics match Cache::stats()",
+          "[c_api][smalltier]") {
+  TempCacheDir tmp;
+  const std::string cache_path = tmp.path();
+  constexpr size_t kMiB = size_t{1024} * 1024;
+  CycloneCacheConfig config{};
+  config.cache_path = cache_path.c_str();
+  config.cache_size_bytes = 1024 * kMiB;
+  config.enable_checksum = 1;
+  config.enable_mmap_directory = 1;
+  config.small_tier_percent = 10;
+
+  CycloneCacheHandle *cache = nullptr;
+  REQUIRE(cyclone_cache_create(&config, &cache) == CYCLONE_OK);
+  REQUIRE(cyclone_cache_small_tier_active(cache) == 1);
+
+  // Overfill some buckets of both tiers, by different amounts, so that all
+  // six values are nonzero and no two are equal: a field filled from the
+  // wrong source cannot pass.
+  const auto overfill = [&](CycloneTier tier, uint32_t buckets,
+                            uint32_t used_buckets, size_t keys) {
+    size_t written = 0;
+    bool ok = true;
+    for (size_t i = 0; written < keys; ++i) {
+      const std::string key = "tier-key-" + std::to_string(i);
+      if (cyclone::CacheKey(key).bucket_hash() % buckets >= used_buckets) {
+        continue;
+      }
+      ok = ok && cyclone_cache_write_tier(cache, key.data(), key.size(), "v", 1,
+                                          tier) == CYCLONE_OK;
+      ++written;
+    }
+    REQUIRE(ok);
+  };
+  overfill(CYCLONE_TIER_DEFAULT, 16384, 64, 9000);  // in each of 16 stripes
+  overfill(CYCLONE_TIER_SMALL, 65536, 2048, 24000);
+
+  CycloneCacheStats c{};
+  REQUIRE(cyclone_cache_stats(cache, &c) == CYCLONE_OK);
+  const std::set<uint64_t> distinct = {0,
+                                       c.default_tier_entries,
+                                       c.default_tier_bucket_full_evictions,
+                                       c.default_tier_tag_collision_evictions,
+                                       c.small_tier_entries,
+                                       c.small_tier_bucket_full_evictions,
+                                       c.small_tier_tag_collision_evictions};
+  REQUIRE(distinct.size() == 7);
+
+  // A second cache on the same files: these values live in the shared
+  // directories, so it reports the same ones.
+  cyclone::CacheConfig cpp_config;
+  cpp_config.set_ram_cache_size(0);
+  cpp_config.set_multi_process(0, 1);
+  cpp_config.set_small_tier_percent(10);
+  auto peer = cyclone::Cache::create(cpp_config);
+  REQUIRE(peer.has_value());
+  REQUIRE((*peer)->add_volume(cache_path, 1024 * kMiB).has_value());
+  REQUIRE((*peer)->start().has_value());
+  const cyclone::CacheStats s = (*peer)->stats();
+  CHECK(c.default_tier_entries == s.default_tier.entries);
+  CHECK(c.default_tier_bucket_full_evictions ==
+        s.default_tier.bucket_full_evictions);
+  CHECK(c.default_tier_tag_collision_evictions ==
+        s.default_tier.tag_collision_evictions);
+  CHECK(c.small_tier_entries == s.small_tier.entries);
+  CHECK(c.small_tier_bucket_full_evictions ==
+        s.small_tier.bucket_full_evictions);
+  CHECK(c.small_tier_tag_collision_evictions ==
+        s.small_tier.tag_collision_evictions);
+  peer->reset();
   cyclone_cache_destroy(cache);
 }
 
