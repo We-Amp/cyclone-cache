@@ -27,7 +27,14 @@ class CacheKey {
                            std::string_view hostname = {});
   static CacheKey from_digest(std::span<const std::byte, kDigestSize> digest);
 
+  // Stripe choice within a volume: digest bytes 0..3.
   [[nodiscard]] uint32_t segment_hash() const;
+  // Volume choice among a cache's default volumes: a 64-bit mix of the whole
+  // digest (the four little-endian 64-bit words XORed, then the splitmix64
+  // finalizer).  Independent of segment_hash(), so the volume a key lands in
+  // says nothing about its stripe, and every volume reaches all of its
+  // stripes.
+  [[nodiscard]] uint64_t route_hash() const;
   [[nodiscard]] uint32_t bucket_hash() const;
   [[nodiscard]] uint16_t tag()
       const;  // 12-bit collision tag (stored in 16-bit)

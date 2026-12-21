@@ -264,6 +264,11 @@ struct Cache::Impl {
   // the small volume must never participate in default routing, otherwise a
   // fraction of untagged keys would land in (and churn) the small tier.
   std::vector<Volume *> default_volumes;
+  // Size-weighted routing table over default_volumes, rebuilt by start()
+  // once every volume is open (an unsized volume learns its size there):
+  // route_cum_bytes[i] is the stripe bytes of default volumes 0..i.  Fixed
+  // while running (add_volume() is Busy then).  See select_volume().
+  std::vector<uint64_t> route_cum_bytes;
   // The dedicated Tier::kSmall volume; nullptr = small tier disabled (kSmall
   // operations then fall back to default routing).
   Volume *small_volume = nullptr;
@@ -667,6 +672,16 @@ std::expected<void, CacheError> Cache::start() {
   }
 #endif
 
+  // Size-weighted default routing (select_volume): every volume is open
+  // here, so an unsized one has its size.
+  _impl->route_cum_bytes.clear();
+  _impl->route_cum_bytes.reserve(_impl->default_volumes.size());
+  uint64_t cum_bytes = 0;
+  for (const Volume *volume : _impl->default_volumes) {
+    cum_bytes += volume->stripe_bytes();
+    _impl->route_cum_bytes.push_back(cum_bytes);
+  }
+
   // (re)build the read-handle anchors — every open() above may
   // have created a fresh MappedFile, so anchors from a previous
   // start()/stop() cycle would pin the wrong mapping.
@@ -954,17 +969,33 @@ bool Cache::is_running() const { return _impl->running; }
 // keys hash-route over the default-role volumes only — the small volume
 // never participates in default hash routing.  The fallback lets integrators
 // pass a tier unconditionally regardless of configuration.
+//
+// Default routing is weighted by size and independent of the stripe choice:
+// the volume comes from route_hash() (a mix of the whole digest), the stripe
+// inside it from segment_hash() (digest bytes 0..3).  Routing both on
+// segment_hash() modulo a count let a volume reach only
+// 1/gcd(volumes, stripes) of its stripes.  The hash is mapped onto the total
+// stripe bytes and the key goes to the first volume whose cumulative stripe
+// bytes exceed that point, so each volume takes a share of keys equal to its
+// share of the space.  Every process sharing the files must therefore add
+// the same volumes, in the same order, with the same sizes.  A single default
+// volume (every cache the products and the C API create) skips all of it.
 static Volume *select_volume(const std::vector<Volume *> &default_volumes,
+                             const std::vector<uint64_t> &route_cum_bytes,
                              Volume *small_volume, const CacheKey &key,
                              Tier tier) {
   if (tier == Tier::kSmall && small_volume != nullptr) {
     return small_volume;
   }
-  if (default_volumes.empty()) {
-    return nullptr;
+  if (default_volumes.size() <= 1) {
+    return default_volumes.empty() ? nullptr : default_volumes.front();
   }
-  uint32_t idx = key.segment_hash() % default_volumes.size();
-  return default_volumes[idx];
+  if (route_cum_bytes.size() != default_volumes.size() ||
+      route_cum_bytes.back() == 0) {
+    return default_volumes.front();  // not started (callers check running)
+  }
+  return default_volumes[route_default_volume(key.route_hash(),
+                                              route_cum_bytes)];
 }
 
 // Acquire shared lock, verify running, select volume — common guard for all
@@ -982,8 +1013,8 @@ Cache::lock_and_select(const CacheKey &key, Tier tier) const {
   if (!_impl->running || _impl->stopping) {
     return make_unexpected(CacheError::NotInitialized);
   }
-  Volume *volume =
-      select_volume(_impl->default_volumes, _impl->small_volume, key, tier);
+  Volume *volume = select_volume(_impl->default_volumes, _impl->route_cum_bytes,
+                                 _impl->small_volume, key, tier);
   if (volume == nullptr) {
     return make_unexpected(CacheError::NotInitialized);
   }
@@ -997,8 +1028,8 @@ Task<std::expected<ReadHandle, CacheError>> Cache::open_read(
     co_return make_unexpected(CacheError::NotInitialized);
   }
 
-  Volume *volume =
-      select_volume(_impl->default_volumes, _impl->small_volume, key, tier);
+  Volume *volume = select_volume(_impl->default_volumes, _impl->route_cum_bytes,
+                                 _impl->small_volume, key, tier);
   if (volume == nullptr) {
     co_return make_unexpected(CacheError::NotInitialized);
   }
@@ -1018,8 +1049,8 @@ Task<std::expected<WriteHandle, CacheError>> Cache::open_write(
     co_return make_unexpected(CacheError::NotInitialized);
   }
 
-  Volume *volume =
-      select_volume(_impl->default_volumes, _impl->small_volume, key, tier);
+  Volume *volume = select_volume(_impl->default_volumes, _impl->route_cum_bytes,
+                                 _impl->small_volume, key, tier);
   if (volume == nullptr) {
     co_return make_unexpected(CacheError::NotInitialized);
   }
@@ -1040,8 +1071,8 @@ Task<std::expected<void, CacheError>> Cache::remove(const CacheKey &key,
     co_return make_unexpected(CacheError::NotInitialized);
   }
 
-  Volume *volume =
-      select_volume(_impl->default_volumes, _impl->small_volume, key, tier);
+  Volume *volume = select_volume(_impl->default_volumes, _impl->route_cum_bytes,
+                                 _impl->small_volume, key, tier);
   if (volume == nullptr) {
     co_return make_unexpected(CacheError::NotInitialized);
   }
@@ -1056,8 +1087,8 @@ Task<std::expected<bool, CacheError>> Cache::exists(const CacheKey &key,
     co_return make_unexpected(CacheError::NotInitialized);
   }
 
-  Volume *volume =
-      select_volume(_impl->default_volumes, _impl->small_volume, key, tier);
+  Volume *volume = select_volume(_impl->default_volumes, _impl->route_cum_bytes,
+                                 _impl->small_volume, key, tier);
   if (volume == nullptr) {
     co_return make_unexpected(CacheError::NotInitialized);
   }
@@ -1182,8 +1213,8 @@ void Cache::evict_from_ram_cache(const CacheKey &key, AlternateId id,
   if (tier == Tier::kSmall && _impl->small_volume != nullptr) {
     return;
   }
-  Volume *volume =
-      select_volume(_impl->default_volumes, _impl->small_volume, key, tier);
+  Volume *volume = select_volume(_impl->default_volumes, _impl->route_cum_bytes,
+                                 _impl->small_volume, key, tier);
   if (volume != nullptr) {
     volume->evict_from_ram_cache(key, id);
   }

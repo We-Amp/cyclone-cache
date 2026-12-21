@@ -351,6 +351,21 @@ class FastDivU64 {
   uint64_t _m = 0;
 };
 
+// Size-weighted default-volume routing (Cache's select_volume): the index of
+// the first volume whose cumulative stripe bytes exceed the point the key's
+// route_hash() maps to in [0, total).  `cum_bytes` holds the running sums of
+// the default volumes' stripe bytes, in add order; it must be non-empty with
+// a nonzero total.  Exposed for the routing tests.
+[[nodiscard]] inline size_t route_default_volume(
+    uint64_t route_hash, std::span<const uint64_t> cum_bytes) noexcept {
+  const uint64_t point = FastDivU64::mulhi(route_hash, cum_bytes.back());
+  size_t idx = 0;
+  while (cum_bytes[idx] <= point) {  // a handful of volumes: a linear scan
+    ++idx;
+  }
+  return idx;
+}
+
 // A reader's (or writer's) snapshot of one stripe -- Sigma in
 // doc/design/wrap-retention.md.  Loaded by Volume::snapshot(): the epoch
 // FIRST (seq_cst), then the write cursor (acquire).  Every admission
@@ -1565,6 +1580,15 @@ class Volume : public std::enable_shared_from_this<Volume> {
   std::expected<void, CacheError> open();
   void close();
   bool is_open() const { return _fd >= 0; }
+  // Sum of the stripe sizes of the open volume (0 when closed): the weight
+  // Cache gives this volume in its size-weighted key routing.
+  [[nodiscard]] uint64_t stripe_bytes() const noexcept {
+    uint64_t total = 0;
+    for (const auto &stripe : _stripes) {
+      total += stripe->size;
+    }
+    return total;
+  }
 
 #ifndef _WIN32
   // Live backing-file identity (POSIX): {st_dev, st_ino} from fstat(_fd), or

@@ -171,6 +171,7 @@ if(CYCLONE_BUILD_TESTS)
 
   add_executable(cyclone-tests
     tests/unit/test_key.cpp
+    tests/unit/test_volume_routing.cpp
     tests/unit/test_directory.cpp
     tests/unit/test_document.cpp
     tests/unit/test_crc32c.cpp

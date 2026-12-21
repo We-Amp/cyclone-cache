@@ -602,11 +602,14 @@ struct CacheConfig {
   // CacheStats::ram_coherence_rejections against ram_cache_hits to measure it
   // on your own workload (see doc/multi-process.md for the rate table).
   //
-  // ASSUMES A FIXED VOLUME SET.  Key-to-volume routing is by
-  // segment_hash() % default_volumes.size(), so a key's stamp always
+  // ASSUMES A FIXED VOLUME SET.  Key-to-volume routing depends on the
+  // default volumes' sizes and their order (it is weighted by each volume's
+  // stripe bytes; see select_volume in cache.cpp), so a key's stamp always
   // originates from the same volume's directory only while the default-volume
   // set is unchanged after start().  Do not add volumes to a running cache
-  // with this enabled.
+  // with this enabled.  For the same reason every process sharing a set of
+  // volume files must add the same volumes, in the same order, with the same
+  // sizes.
   bool cross_process_ram_coherence = false;
 
   // Periodic sync of persistent (mmap'd) directories.  Only used when

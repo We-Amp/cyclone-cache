@@ -95,6 +95,23 @@ uint32_t CacheKey::segment_hash() const {
   return result;
 }
 
+uint64_t CacheKey::route_hash() const {
+  // Explicit little-endian loads, so the value (and with it the key-to-volume
+  // routing every peer must agree on) does not depend on host byte order.
+  uint64_t x = 0;
+  for (size_t word = 0; word < kDigestSize / 8; ++word) {
+    uint64_t w = 0;
+    for (size_t i = 0; i < 8; ++i) {
+      w |= static_cast<uint64_t>(_hash[word * 8 + i]) << (8 * i);
+    }
+    x ^= w;
+  }
+  // splitmix64 finalizer.
+  x = (x ^ (x >> 30U)) * uint64_t{0xBF58476D1CE4E5B9};
+  x = (x ^ (x >> 27U)) * uint64_t{0x94D049BB133111EB};
+  return x ^ (x >> 31U);
+}
+
 uint32_t CacheKey::bucket_hash() const {
   uint32_t result;
   std::memcpy(&result, _hash.data() + sizeof(uint32_t), sizeof(result));

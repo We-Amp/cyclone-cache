@@ -431,6 +431,14 @@ uint32_t segment_hash() const;
 Returns hash for stripe/segment selection.
 
 ```cpp
+uint64_t route_hash() const;
+```
+
+Returns the hash a cache with several default volumes routes on: a 64-bit mix
+of the whole digest, independent of `segment_hash()`. Routing is weighted by
+each volume's size.
+
+```cpp
 uint32_t bucket_hash() const;
 ```
 

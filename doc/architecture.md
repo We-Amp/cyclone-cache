@@ -83,10 +83,16 @@ graph TD
     MF --> Disk[(Disk)]
 ```
 
-**Key → placement.** `CacheKey` is `SHA-256(url[/hostname])` (`key.cpp`). Three
-disjoint byte-slices of the digest drive placement:
+**Key → placement.** `CacheKey` is `SHA-256(url[/hostname])` (`key.cpp`). The
+digest drives placement:
 
-- `segment_hash()` (bytes 0–3) → **which stripe** (and which volume): `stripe_index = segment_hash() % num_stripes`.
+- `route_hash()` (a mix of the whole digest) → **which default volume**, when a
+  cache has more than one: the hash is mapped onto the volumes' total stripe
+  bytes, so each volume takes a share of keys equal to its share of the space,
+  independent of the stripe choice below. Peers sharing the files must add the
+  same volumes in the same order with the same sizes. One default volume skips
+  this.
+- `segment_hash()` (bytes 0–3) → **which stripe**: `stripe_index = segment_hash() % num_stripes`.
 - `bucket_hash()` (bytes 4–7) → **which directory bucket** within the stripe.
 - `tag()` (bytes 8–9, 12-bit) → **collision tag** within the 4-entry bucket.
 
@@ -898,7 +904,7 @@ directory.
 
 `Cache::read_sync` → `Volume::read_sync` (`Volume::read_sync`):
 
-1. Take **one gate shard shared**, check `running`, route to the volume (`segment_hash`).
+1. Take **one gate shard shared**, check `running`, route to the volume (`route_hash`, size-weighted; skipped with one default volume).
 2. `select_stripe` (`segment_hash % stripe_count`).
 3. **RAM check first** — CLFUS `get` on the key's segment; on hit, build a RAM `ReadHandle` (owns a copied buffer), `record_hit`, return. No borrow/lease.
 4. **Disk probe** — take a `StripeSnapshot` (`G`, then `W`); run the directory **seqlock read** (no stripe lock), admitting each tag match by position class against the snapshot. For each admitted match: `map_region`, validate the `Document`, **verify `first_key`**, check the **pass stamp** and exposure threshold (`admit_document`), **CRC-verify** unless this incarnation's token (offset, pass stamp, full CRC, lengths, key prefix) is already in the CRC-validation cache.

@@ -21,6 +21,18 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **A cache with more than one default volume used only part of each
+  volume.** Keys were routed to a volume and to a stripe inside it by the
+  same hash bits, so each volume reached only 1/gcd(volumes, stripes) of its
+  stripes: two 512 MiB volumes held about half of what one 1 GiB volume
+  holds, four about a quarter. Keys were also split evenly whatever the
+  volume sizes. A key's volume now comes from a mix of the whole key hash,
+  weighted by each volume's size, so every stripe is used and a larger
+  volume takes a proportionally larger share. Caches with one default volume
+  (including every cache created through the C API) and the small-object
+  tier are unchanged. A multi-volume cache starts cold once; processes
+  sharing a multi-volume set must be restarted together and must add the
+  same volumes, in the same order, with the same sizes.
 - ThreadSanitizer no longer reports the directory's lock-free lookups
   (`Directory`/`MmapDirectory` probe) as data races, so embedders no longer
   need TSan suppressions for them. Builds without TSan are unchanged.
