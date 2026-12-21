@@ -88,8 +88,10 @@ TEST_CASE("Directory capacity: buckets follow the stripe and the tier",
   CHECK(directory_buckets_for(640 * kMiB, Tier::kDefault) == 40960);
   // Small stripes never drop below the floor; huge ones stop at 2^22.
   CHECK(directory_buckets_for(1 * kMiB, Tier::kSmall) == kMinDirectoryBuckets);
-  CHECK(directory_buckets_for(size_t{1} << 40U, Tier::kDefault) ==
-        kMaxDirectoryBuckets);
+  if constexpr (sizeof(size_t) > 4) {
+    CHECK(directory_buckets_for(static_cast<size_t>(uint64_t{1} << 40U),
+                                Tier::kDefault) == kMaxDirectoryBuckets);
+  }
   // A partial bucket's worth rounds up.
   CHECK(directory_buckets_for(256 * kMiB + 1, Tier::kDefault) == 16385);
 }

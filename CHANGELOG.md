@@ -493,9 +493,9 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `tag_collision_evictions`), and the same six values at the tail of
   `CycloneCacheStats` (`default_tier_*`, `small_tier_*`). In multi-process
   mode the eviction counts are kept in the shared directory, so they cover
-  every process since the volume file was created instead of one process's
-  share. `CycloneCacheStats` grows: rebuild every C consumer against this
-  header.
+  every process since the volume was created or last reset instead of one
+  process's share. `CycloneCacheStats` grows: rebuild every C consumer
+  against this header.
 
 - Fuzz targets for the asynchronous C API, HTTP metadata decoding and HTTP
   variant selection, run by the nightly fuzz job.
@@ -717,7 +717,8 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   directory costs 44 bytes per bucket, about 2% of a small-tier stripe and
   0.3% of a default one. File names, the volume header and the mmap
   directory version change, so the new files sit next to the old ones;
-  remove the old ones, or let the reclaim do it where it is enabled.
+  remove the old ones, or set `CacheConfig::reclaim_policy` to have
+  `start()` do it.
 
 - The fsync of every volume after each hit-count flush cycle is now opt-in,
   through `CacheConfig::fsync_after_hit_flush` (default off; C++ only). Hit

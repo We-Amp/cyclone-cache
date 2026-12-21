@@ -17,6 +17,7 @@
 #include "core/volume.hpp"  // route_default_volume, FastDivU64
 #include "cyclone/cache.hpp"
 #include "cyclone/key.hpp"
+#include "support/temp_cache.hpp"
 
 #ifdef _WIN32
 #include <process.h>
@@ -209,4 +210,26 @@ TEST_CASE("Volume routing: several volumes retain as much as one",
                             << many);
     CHECK(many * 10 >= one * 9);
   }
+}
+
+TEST_CASE("Volume routing: a single volume takes every key", "[routing]") {
+  TempCacheDir dir;
+  CacheConfig config;
+  config.ram_cache_size = 0;
+  auto cache = Cache::create(config).value();
+  REQUIRE(cache->add_volume(dir.path(), 64 * kMiB).has_value());
+  REQUIRE(cache->volume_files().size() == 1);
+  REQUIRE(cache->start().has_value());
+  const std::vector<std::byte> payload(64, std::byte{0x5A});
+  constexpr size_t kKeys = 1000;
+  for (size_t i = 0; i < kKeys; ++i) {
+    auto w = cache->write_sync(nth_key(i), payload.size());
+    REQUIRE(w.has_value());
+    REQUIRE(w->write_sync(payload).has_value());
+    REQUIRE(w->close_sync().has_value());
+  }
+  for (size_t i = 0; i < kKeys; ++i) {
+    CHECK(cache->read_sync(nth_key(i)).has_value());
+  }
+  CHECK(cache->stats().default_tier.entries == kKeys);
 }

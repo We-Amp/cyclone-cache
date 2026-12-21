@@ -35,10 +35,10 @@ struct TierStats {
   // full with a colliding tag (tag_collision_evictions); the same events as
   // the CacheStats fields of those names.  In multi-process (mmap-directory)
   // mode these are CUMULATIVE ACROSS PROCESSES: every writer adds to
-  // counters in the shared directory, so they count since the volume file
-  // was created, whichever process evicted.  Otherwise process-local.  A
-  // rising bucket_full_evictions means the tier runs out of directory
-  // entries before it runs out of space.
+  // counters in the shared directory, so they count since the volume was
+  // created or last reset, whichever process evicted.  Otherwise process-local.
+  // A rising bucket_full_evictions means the tier runs out of directory entries
+  // before it runs out of space.
   uint64_t bucket_full_evictions = 0;
   uint64_t tag_collision_evictions = 0;
 };

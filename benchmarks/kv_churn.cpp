@@ -81,11 +81,6 @@ constexpr size_t kReopenGets = 10000;
 // Stream heads printed for the cross-harness check (the spec asks for 5;
 // 12 also shows the first zipf+scan scan keys).
 constexpr int kVectorLength = 12;
-// Directory buckets per stripe.  Source of truth: kDirectoryEntriesPerSegment
-// in src/core/volume.cpp, file-local there and so not reachable for a
-// static_assert; keep the two in sync by hand.  Only used to PRINT and size
-// the data area; the store itself never reads this.
-constexpr size_t kDirBucketsPerStripe = 16 * 1024;
 constexpr size_t kPage = 4096;
 constexpr size_t kVolumeHeaderSize = 64;
 static_assert(kVolumeHeaderSize == VolumeHeader::kSize,
@@ -330,18 +325,29 @@ void drop_caches(const Options& opts) {
 // ---------------------------------------------------------------------------
 // Store
 // ---------------------------------------------------------------------------
-size_t dir_bytes_per_stripe() {
-  const size_t raw = MmapDirectory::required_size(kDirBucketsPerStripe);
+size_t dir_buckets(size_t stripe_size) {
+  return directory_buckets_for(stripe_size, Tier::kDefault);
+}
+
+size_t dir_bytes_per_stripe(size_t stripe_size) {
+  const size_t raw = MmapDirectory::required_size(dir_buckets(stripe_size));
   return (raw + kPage - 1) / kPage * kPage;
 }
 
 // Auto geometry: churn_stripe_count() even-tiled stripes (16 once the volume
-// is >= 512 MiB), each with a fixed-size mmap directory at its head.  Size the
-// volume so the stripes' DATA areas sum to the requested capacity.
+// is >= 512 MiB), each with an mmap directory sized from the stripe at its
+// head.  Size the volume so the stripes' DATA areas sum to the requested
+// capacity.
 size_t volume_size_for(size_t capacity) {
   const size_t stripes = churn_stripe_count(capacity);
-  const size_t raw =
-      kVolumeHeaderSize + capacity + (stripes * dir_bytes_per_stripe());
+  // The directory grows with the stripe and is part of it: repeat until the
+  // two agree (it adds about 0.3% per round, so this ends quickly).
+  const size_t data = (capacity + stripes - 1) / stripes;
+  size_t dir = dir_bytes_per_stripe(data);
+  while (dir_bytes_per_stripe(data + dir) != dir) {
+    dir = dir_bytes_per_stripe(data + dir);
+  }
+  const size_t raw = kVolumeHeaderSize + capacity + (stripes * dir);
   return (raw + kPage - 1) / kPage * kPage;
 }
 
@@ -808,14 +814,17 @@ int main(int argc, char* argv[]) {
               << " stripes, the auto-geometry model predicts "
               << expected_stripes << "\n";
   }
+  // The base stripe is page-floored; the last one absorbs the remainder.
+  const size_t base_stripe =
+      static_cast<size_t>(geo.stripe_bytes / geo.stripe_count) / kPage * kPage;
   const uint64_t data_area =
-      geo.stripe_bytes - geo.stripe_count * dir_bytes_per_stripe();
+      geo.stripe_bytes - geo.stripe_count * dir_bytes_per_stripe(base_stripe);
   std::cerr
       << "Cyclone tuning:\n"
       << "  volume size             = " << volume_size_for(opts.capacity)
-      << " B, " << geo.stripe_count << " stripes, " << dir_bytes_per_stripe()
-      << " B mmap directory each ("
-      << kDirBucketsPerStripe * MmapDirectory::kEntriesPerBucket
+      << " B, " << geo.stripe_count << " stripes, "
+      << dir_bytes_per_stripe(base_stripe) << " B mmap directory each ("
+      << dir_buckets(base_stripe) * MmapDirectory::kEntriesPerBucket
       << " entries/stripe)\n"
       << "  usable data area        = " << data_area << " B ("
       << fixed(static_cast<double>(data_area) /

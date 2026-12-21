@@ -16,9 +16,9 @@ as a C++ API and a C ABI.
 |------|---------|----------------|
 | **Stripe (= Segment)** | The cache partitioning unit. The C API `num_segments` (`cyclone_c.h`) and `CacheKey::segment_hash()` (`key.hpp`) refer to the SAME stripes this doc describes — there is exactly ONE partitioning dimension. `stripe_index = key.segment_hash() % num_stripes`. | `key.hpp`, `cyclone_c.h`, "Volumes and Stripes" |
 | **Volume** | A single cache file on disk, divided into stripes for parallel access. | `src/core/volume.hpp`, "Volumes and Stripes" |
-| **VolumeHeader** | 64-byte header at offset 0; magic `0x43594C4E` ("CYLN") + format major/minor. Format major is **v9**. | `src/core/volume.hpp` (`VolumeHeader`) |
+| **VolumeHeader** | 64-byte header at offset 0; magic `0x43594C4E` ("CYLN") + format major/minor. Format major is **v10**. | `src/core/volume.hpp` (`VolumeHeader`) |
 | **Directory entry** | Compact 10-byte key→offset record. Bitfields: `tag` (12-bit collision tag), `phase` (1-bit phase GC), `head` (1-bit, first fragment), `pinned` (1-bit, reserved for do-not-evict, not enforced by eviction today), 40-bit `offset` (byte offset within the stripe; 1 TiB/stripe), `fill_serial` (16-bit serial of the write that filled the document; a read serves the document only when its own `fill_serial` matches). Carries **no key material**. | `src/core/directory.hpp` (`DirEntry`) |
-| **Document / fragment** | On-disk record (132-byte header, format major **v9**). The format reserves `FirstFrag`/`MiddleFrag`/`LastFrag` types, but the implementation writes only `SingleFrag` documents today: a document must fit in one stripe's data area (write fails with `NoSpace` otherwise) and under `max_object_size` (`ObjectTooLarge`). | `src/core/document.hpp` (`Document`) |
+| **Document / fragment** | On-disk record (132-byte header, format major **v10**). The format reserves `FirstFrag`/`MiddleFrag`/`LastFrag` types, but the implementation writes only `SingleFrag` documents today: a document must fit in one stripe's data area (write fails with `NoSpace` otherwise) and under `max_object_size` (`ObjectTooLarge`). | `src/core/document.hpp` (`Document`) |
 | **bucket_hash / tag** | Within a stripe, `bucket_hash()` selects the directory bucket; `tag()` is the 12-bit collision tag. | `key.hpp` |
 | **Alternate / AlternateId** | A content variant under one key (Original, Brotli, Gzip, WebP, AVIF, JpegXL, Custom…). `AlternateId` normalizes UA capabilities into discrete classes. | `alternate.hpp` |
 | **Alternate chain** | Singly-linked list of alternates via `next_alternate_offset`. Directory points to the **head** (newest); **tail** is typically Original (oldest). Max 64 per key. | "Alternate Chains" |
@@ -241,9 +241,9 @@ overwritten.
 
 ### Document Format
 
-Each cached entry is a document with a 132-byte header (**v9** format,
+Each cached entry is a document with a 132-byte header (**v10** format,
 `document.hpp` (`Document`)). `Document::kVersionMajor` and
-`VolumeHeader::kFormatVersionMajor` are kept in lockstep at 9. The format
+`VolumeHeader::kFormatVersionMajor` are kept in lockstep at 10. The format
 reserves `FirstFrag`/`MiddleFrag`/`LastFrag` document types for spanning a
 large value across fragments, but the implementation writes only
 `SingleFrag` documents today (both write sites hardcode `Document::Type::SingleFrag`,
@@ -348,6 +348,7 @@ auto-resets on open when `auto_reset_on_incompatible`, default true,
 | v7 | alternate chains are depth-bounded at write time; the bump leaves pre-bound (over-deep, possibly cyclic) chains behind rather than repairing them |
 | v8 | the document checksum is CRC-32C instead of CRC-32/ISO-HDLC; no byte of the layout moved, but every pre-v8 checksum was computed over a different polynomial, so the bump leaves those rings behind |
 | v9 | the document checksum also covers the fixed document header (every field that never changes after the write); no byte of the layout moved, but every pre-v9 checksum covers less and would fail verification, so the bump leaves those rings behind. The document's `sync_serial` became `fill_serial` and the directory entry's unused `next` word its 16-bit twin, and `next_alternate_offset` carries the successor's serial in bits 48-63 above its 40-bit offset: all carry the serial of the write that filled the document, and a read uses a document only when the serial of the entry or link it was reached through agrees |
+| v10 | each stripe's directory is sized from the stripe (target mean entry 512 bytes on the small-object tier, 4 KiB on default volumes, at least 16,384 buckets) instead of a fixed 16,384 buckets; the count is authoritative in `VolumeHeader::directory_buckets`, and the mmap directory (version 3) carries cross-process eviction counters. A layout change: a stripe's data area can start at another offset |
 
 ### Alternate Chains
 

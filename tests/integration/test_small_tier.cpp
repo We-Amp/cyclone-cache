@@ -8,9 +8,11 @@
 // stripes' GC phase and invalidates everything there — the small volume
 // never participates in default routing, so its entries must survive.
 
+#include <algorithm>
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -627,20 +629,24 @@ TEST_CASE("Small tier is sized in whole stripes", "[smalltier][sizing]") {
   // nearest whole 128 MB stripe and the volume gets exactly those stripes
   // plus its header, so no configured byte sits in an unusable tail.
   const struct {
-    size_t total;
+    uint32_t total_mb;
     uint32_t percent;
     size_t stripes;
-    size_t old_small;  // the pre-whole-stripe size: total / 100 * pct, floored
   } kRows[] = {
-      {1024 * kMB, 10, 1, kMinStripe + kVolumeHeaderSize},  // module default
-      {1024 * kMB, 20, 2, 1024 * kMB / 100 * 20},
-      {2048 * kMB, 10, 2, 2048 * kMB / 100 * 10},
-      {4096 * kMB, 10, 3, 4096 * kMB / 100 * 10},
-      {10000 * kMB, 10, 8, 10000 * kMB / 100 * 10},  // Envoy default
+      {1024, 10, 1}, {1024, 20, 2},  {2048, 10, 2},
+      {4096, 10, 3}, {10000, 10, 8},
   };
   for (const bool mp : {false, true}) {
     for (const auto &row : kRows) {
-      INFO("total=" << row.total << " pct=" << row.percent << " mp=" << mp);
+      INFO("total_mb=" << row.total_mb << " pct=" << row.percent
+                       << " mp=" << mp);
+      if (uint64_t{row.total_mb} * kMB > SIZE_MAX) {
+        continue;  // does not fit a 32-bit size_t
+      }
+      const size_t total = row.total_mb * kMB;
+      // The size before whole stripes: the plain share, at least one stripe.
+      const size_t old_small =
+          std::max(total / 100 * row.percent, kMinStripe + kVolumeHeaderSize);
       const std::string path = temp_path("whole_stripes");
       CacheConfig config;
       config.ram_cache_size = 0;
@@ -650,19 +656,19 @@ TEST_CASE("Small tier is sized in whole stripes", "[smalltier][sizing]") {
         config.set_enable_checksum(true);
       }
       auto cache = Cache::create(config).value();
-      REQUIRE(cache->add_volume(path, row.total).has_value());
+      REQUIRE(cache->add_volume(path, total).has_value());
       REQUIRE(cache->small_tier_active());
       const size_t small = row.stripes * kMinStripe + kVolumeHeaderSize;
       const auto files = cache->volume_files();
       REQUIRE(files.size() == 2);
-      CHECK(files[0].file_path == fp_default(path, row.total - small, mp));
+      CHECK(files[0].file_path == fp_default(path, total - small, mp));
       CHECK(files[1].file_path == fp_small(path, small, mp));
       // The name encodes the stripe geometry, not the raw size: it changes
       // with the stripe count only.  At 4 GB / 10% the count stays 3, so the
       // existing ".small" is reopened (warm) under the same name.
       const bool same_count =
-          (row.old_small - kVolumeHeaderSize) / kMinStripe == row.stripes;
-      CHECK((fp_small(path, row.old_small, mp) == files[1].file_path) ==
+          (old_small - kVolumeHeaderSize) / kMinStripe == row.stripes;
+      CHECK((fp_small(path, old_small, mp) == files[1].file_path) ==
             same_count);
       cleanup(path);
     }

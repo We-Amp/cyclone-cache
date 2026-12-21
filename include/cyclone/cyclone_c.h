@@ -441,9 +441,9 @@ typedef struct {
    * above).  *_entries: directory entries the tier holds.  The eviction
    * counts are the bucket_full_evictions / tag_collision_evictions events
    * of that tier; in multi-process mode (enable_mmap_directory) they are
-   * CUMULATIVE ACROSS PROCESSES since the volume file was created (kept in
-   * the shared directory), otherwise process-local.  The small_tier_* fields
-   * stay 0 when the small tier is off. */
+   * CUMULATIVE ACROSS PROCESSES since the volume was created or last reset
+   * (kept in the shared directory), otherwise process-local.  The small_tier_*
+   * fields stay 0 when the small tier is off. */
   uint64_t default_tier_entries;
   uint64_t default_tier_bucket_full_evictions;
   uint64_t default_tier_tag_collision_evictions;

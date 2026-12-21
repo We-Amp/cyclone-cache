@@ -590,8 +590,8 @@ TEST_CASE("Read integrity: no cached CRC verdict survives a close and reopen",
   }
 }
 
-// In-memory directory bucket count (kDirectoryEntriesPerSegment in
-// src/core/volume.cpp), mirrored so the filler keys below never share the
+// In-memory directory bucket count (kMinDirectoryBuckets in
+// src/core/volume.hpp), mirrored so the filler keys below never share the
 // read key's bucket.
 constexpr uint32_t kDirectoryBuckets = 16 * 1024;
 

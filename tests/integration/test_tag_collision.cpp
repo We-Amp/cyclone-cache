@@ -34,8 +34,8 @@ using namespace cyclone;
 
 namespace {
 
-// Buckets per stripe directory, pinned against kDirectoryEntriesPerSegment
-// in volume.cpp (TU-local there, so it cannot be static_asserted).  The
+// Buckets per stripe directory, for the small volumes used here
+// (kMinDirectoryBuckets in core/volume.hpp).  The
 // collision search below keys on bucket_hash() % kBuckets; if the
 // implementation value shrinks to a divisor of this, the found pairs still
 // collide — only an increase would silently weaken these tests.

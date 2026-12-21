@@ -811,7 +811,7 @@ switch (result.error()) {
 
 ## On-Disk Format Versions
 
-The current on-disk format major version is **v9**
+The current on-disk format major version is **v10**
 (`VolumeHeader::kFormatVersionMajor` and `Document::kVersionMajor`, kept in
 lockstep). Version history:
 
@@ -824,13 +824,24 @@ lockstep). Version history:
 | v7 | alternate chains are depth-bounded at write time; the bump leaves pre-bound (over-deep, possibly cyclic) chains behind rather than repairing them |
 | v8 | the document checksum is CRC-32C (Castagnoli) instead of CRC-32/ISO-HDLC, so it has hardware instructions on x86-64 as well as ARMv8; pre-v8 checksums were computed over a different polynomial and the bump leaves those rings behind |
 | v9 | the document checksum also covers the fixed document header (every field that never changes after the write); no byte of the layout moved, but every pre-v9 checksum covers less and would fail verification, so the bump leaves those rings behind. The document's `sync_serial` became `fill_serial` and the directory entry's unused `next` word its 16-bit twin, and `next_alternate_offset` carries the successor's serial in bits 48-63 above its 40-bit offset: all carry the serial of the write that filled the document, and a read uses a document only when the serial of the entry or link it was reached through agrees |
+| v10 | each stripe's directory is sized from the stripe (target mean entry 512 bytes on the small-object tier, 4 KiB on default volumes, at least 16,384 buckets) instead of a fixed 16,384 buckets; the count is authoritative in `VolumeHeader::directory_buckets`, and the mmap directory (version 3) carries cross-process eviction counters. A layout change: a stripe's data area can start at another offset |
 
 ### Automatic Migration
 
-Migration is automatic: opening a volume whose major version predates v9
-resets (reinitializes) it with the current format, losing the cached data —
-entries are cache data, so the cost is a one-time miss spike while the cache
-re-populates. With `auto_reset_on_incompatible = false`, the open fails with
+Migration is automatic. The format version is part of the cache file's name,
+so the first start after an upgrade creates a new file next to the old one and
+the cache starts empty — entries are cache data, so the cost is a one-time miss
+spike while the cache re-populates. Processes of the old version keep serving
+from the old file until they exit.
+
+The old file stays on disk until it is removed. With
+`CacheConfig::reclaim_policy = ReclaimPolicy::kSuperseded` a later `start()`
+removes it once no process has it open; see "Removing Old Cache Files" in
+[api-reference.md](api-reference.md) for when not to turn that on.
+
+A file that carries the current name but another major version in its header is
+reset (reinitialized) with the current format. With
+`auto_reset_on_incompatible = false`, the open fails with
 `IncompatibleVersion` instead.
 
 ### Recommended Migration Strategy

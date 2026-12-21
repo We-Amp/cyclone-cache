@@ -873,6 +873,9 @@ std::expected<void, CacheError> Cache::start() {
           // small tier (see add_volume_locked), and the tracker keyspace has
           // no tier dimension — resolving against the small volume could
           // misattribute a default-tier delta to a same-key small entry.
+          // The first volume that has the key takes the delta.  In a cache
+          // with several volumes that can be a stale copy, written before
+          // keys were routed by size, until it ages out.
           for (auto *volume : impl->default_volumes) {
             auto result = volume->update_hit_count_sync(
                 key, alternate_id, hit_delta, last_access_ms);
@@ -1116,7 +1119,7 @@ bool Cache::is_running() const { return _impl->running; }
 // bytes exceed that point, so each volume takes a share of keys equal to its
 // share of the space.  Every process sharing the files must therefore add
 // the same volumes, in the same order, with the same sizes.  A single default
-// volume (every cache the products and the C API create) skips all of it.
+// volume, which is what the C API creates, skips all of it.
 static Volume *select_volume(const std::vector<Volume *> &default_volumes,
                              const std::vector<uint64_t> &route_cum_bytes,
                              Volume *small_volume, const CacheKey &key,

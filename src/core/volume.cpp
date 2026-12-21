@@ -3323,8 +3323,7 @@ static_assert((MmapDirectory::required_size(kMinDirectoryBuckets) + 4095) /
                       4096 ==
                   177,
               "the data offset at the bucket floor stays at 177 pages");
-static_assert(directory_buckets_for(kMaxDirectoryBuckets * 4 * 4096,
-                                    Tier::kDefault) <= UINT32_MAX,
+static_assert(kMaxDirectoryBuckets <= UINT32_MAX,
               "VolumeHeader::directory_buckets is 32 bits");
 
 bool Volume::has_foreign_directory_version() const {

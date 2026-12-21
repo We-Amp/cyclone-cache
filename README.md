@@ -17,7 +17,7 @@ It is a general-purpose blob store for anything keyed by a hash — HTTP
 responses and their content-negotiated variants, rendered pages, transcoded
 images, or the [KV-cache tensors of an LLM prefix](#kv-cache-for-llm-inference).
 
-**Status:** v0.1.0, pre-release. On-disk format v9. The API is not yet frozen;
+**Status:** v0.1.0, pre-release. On-disk format v10. The API is not yet frozen;
 pin a commit when you depend on it. The numbers below are from one machine
 (Apple M5 / macOS 27) unless they name another; expect different absolutes
 on Linux/NVMe.
