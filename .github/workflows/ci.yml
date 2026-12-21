@@ -216,7 +216,7 @@ jobs:
             fi
           fi
           exit "$rc"
-      # File ownership rules for removing old cache files.  These cases skip
+      # File ownership rules that only root can exercise.  These cases skip
       # themselves in the run above; a run where all of them skip fails.
       - name: Test as root (Linux)
         if: runner.os == 'Linux'

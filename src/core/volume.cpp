@@ -167,7 +167,10 @@ int open_volume_fd(const std::string& path, bool create, bool exclusive) {
         errno = EBUSY;
         break;
       case ERROR_ACCESS_DENIED:
+      case ERROR_DELETE_PENDING:
       case ERROR_LOCK_VIOLATION:
+        // A real permission error, or a file that goes away once its last
+        // handle closes (Volume::OpenRetry::kAccessDenied).
         errno = EACCES;
         break;
       default:
@@ -2205,7 +2208,7 @@ std::optional<uint64_t> reclaim_file(
 
   // Not a file of the live set.
   struct stat named{};
-  if (::fstatat(dir_fd, name, &named, 0) != 0 ||
+  if (::fstatat(dir_fd, name, &named, AT_SYMLINK_NOFOLLOW) != 0 ||
       keep.find({named.st_dev, named.st_ino}) != keep.end()) {
     return std::nullopt;
   }
@@ -2255,7 +2258,7 @@ std::optional<uint64_t> reclaim_file(
 
   // Still the file at that name.
   struct stat at_name{};
-  if (::fstatat(dir_fd, name, &at_name, 0) != 0 ||
+  if (::fstatat(dir_fd, name, &at_name, AT_SYMLINK_NOFOLLOW) != 0 ||
       at_name.st_dev != st.st_dev || at_name.st_ino != st.st_ino) {
     return std::nullopt;
   }
@@ -2318,7 +2321,16 @@ std::vector<ReclaimedFile> reclaim_directory(
 
     ReclaimNames names;
 #ifdef _WIN32
-    std::set<std::string> keep;  // the held-open proof covers these as well
+    // File names, compared as the filesystem does: without regard to case.
+    // The held-open proof covers these files as well.
+    struct NameLess {
+      bool operator()(const std::wstring& a, const std::wstring& b) const {
+        return CompareStringOrdinal(a.c_str(), static_cast<int>(a.size()),
+                                    b.c_str(), static_cast<int>(b.size()),
+                                    TRUE) == CSTR_LESS_THAN;
+      }
+    };
+    std::set<std::wstring, NameLess> keep;
 #else
     std::set<std::pair<dev_t, ino_t>> keep;
 #endif
@@ -2334,7 +2346,7 @@ std::vector<ReclaimedFile> reclaim_directory(
         continue;
       }
 #ifdef _WIN32
-      keep.insert(path_to_utf8(utf8_to_path(volume.file_path).filename()));
+      keep.insert(utf8_to_path(volume.file_path).filename().wstring());
 #endif
       names.add(path_to_utf8(configured.filename()), volume.tier,
                 volume.owner_uid.value_or(self));
@@ -2345,9 +2357,15 @@ std::vector<ReclaimedFile> reclaim_directory(
 
     // Orphans: a caller without any live volume has to ask for it with a
     // zero floor, whatever it says about the set.
+    // None at all while a live volume is open without its lifetime lock:
+    // locks are failing here, so another cache may have an orphan open just
+    // as invisibly.
     const bool floor_waived = options.incomplete_floor.count() <= 0;
+    const bool unlocked =
+        std::any_of(live.begin(), live.end(),
+                    [](const ReclaimLiveVolume& v) { return v.lock_degraded; });
     const bool orphans =
-        options.include_orphans && (!live.empty() || floor_waived);
+        options.include_orphans && !unlocked && (!live.empty() || floor_waived);
     const std::chrono::seconds orphan_floor = complete || floor_waived
                                                   ? std::chrono::seconds(0)
                                                   : options.incomplete_floor;
@@ -2363,9 +2381,9 @@ std::vector<ReclaimedFile> reclaim_directory(
     std::error_code ec;
     for (fs::directory_iterator it(dir_path, ec), end; !ec && it != end;
          it.increment(ec)) {
-      const std::string name = path_to_utf8(it->path().filename());
-      if (keep.find(name) == keep.end()) {
-        consider(name);
+      const fs::path name = it->path().filename();
+      if (keep.find(name.wstring()) == keep.end()) {
+        consider(path_to_utf8(name));
       }
     }
 #else
@@ -2624,6 +2642,8 @@ std::expected<void, CacheError> Volume::open() {
 #ifdef _WIN32
     if (errno == EBUSY) {
       _last_open_retry = OpenRetry::kSharingViolation;
+    } else if (errno == EACCES) {
+      _last_open_retry = OpenRetry::kAccessDenied;
     }
 #else
     if (errno == ELOOP) {

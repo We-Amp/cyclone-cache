@@ -960,6 +960,15 @@ Things to know:
   per removed file on stderr; `reclaim_cache_files()` returns the list.
   `CacheStats::reclaimed_bytes` has the total.
 - Every cache in a `LiveSet` must be started, otherwise nothing is removed.
+  While one of them has a volume open without its lifetime lock
+  (`lock_degraded_opens`), orphans are kept.
+- **After the small-object tier is switched off**, its old files stay until
+  `reclaim_cache_files()` is called with their base name (`cyclone.dat.small`)
+  in `extra_base_stems`; those of the current format also need
+  `include_orphans`.
+- **An older library version may fail to start once** when it starts in the same
+  directory at the moment its file is being checked. No data is lost, and the
+  next start succeeds.
 
 `gc_superseded_on_start` is **deprecated** and keeps its old behaviour: POSIX
 only, every unheld fingerprinted file with the base name (orphans included)
@@ -1696,7 +1705,7 @@ CycloneError cyclone_cache_stats(CycloneCacheHandle *cache,
                                  CycloneCacheStats *out);
 
 // Remove old cache files (see "Removing Old Cache Files").  Create also
-// starts the cache, so the policy is applied by this call, once.
+// starts the cache, so this call applies the policy: one pass per call.
 CycloneError cyclone_cache_set_reclaim_policy(CycloneCacheHandle *cache,
                                               CycloneReclaimPolicy policy);
 

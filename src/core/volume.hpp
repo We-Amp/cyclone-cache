@@ -303,6 +303,7 @@ struct ReclaimLiveVolume {
   std::string file_path;        // the on-disk (fingerprinted) path
   Tier tier = Tier::kDefault;
   std::optional<uint32_t> owner_uid;  // VolumeConfig::owner
+  bool lock_degraded = false;         // Volume::lock_degraded_open()
 #ifndef _WIN32
   std::pair<dev_t, ino_t> identity{};  // of the open file
 #endif
@@ -1685,6 +1686,9 @@ class Volume : public std::enable_shared_from_this<Volume> {
     kAmbiguousLock,     // the lock call failed with an error that does not
                         // prove the filesystem lacks locks (ENOLCK, ...)
     kSharingViolation,  // Windows: another handle allows no sharing
+    kAccessDenied,      // Windows: access denied, which is also what an open
+                        // of a file being deleted gets until it is gone.  A
+                        // real permission error fails after the retries.
   };
   [[nodiscard]] OpenRetry last_open_retry() const { return _last_open_retry; }
   // When set, an open whose shared lifetime lock fails with an ambiguous

@@ -372,6 +372,7 @@ struct Cache::Impl {
       entry.configured_path = volume_files[i].configured_path;
       entry.file_path = volume_files[i].file_path;
       entry.tier = volume_files[i].tier;
+      entry.lock_degraded = volume.lock_degraded_open();
       if (volume.config().owner) {
         entry.owner_uid = volume.config().owner->uid;
       }

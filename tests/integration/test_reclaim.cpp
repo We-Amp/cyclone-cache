@@ -703,6 +703,35 @@ TEST_CASE("A file that is open is kept (lifetime lock)", "[reclaim][guard]") {
   CHECK(t.reclaim() == 1);
 }
 
+TEST_CASE("A cache without its lifetime lock removes no orphans",
+          "[reclaim][guard][orphan]") {
+  const SeamReset reset;
+  TempCacheDir dir;
+  const std::string base = dir.path();
+  const std::string orphan = live_name(base, kOtherSize);
+  auto cache = make_cache(base);
+  Volume::s_shared_lock_errno_for_test.store(ENOLCK);
+  Volume::s_shared_lock_failures_for_test.store(1000);
+  REQUIRE(cache->start().has_value());
+  Volume::s_shared_lock_failures_for_test.store(0);
+  REQUIRE(cache->stats().lock_degraded_opens == 1);
+  cache->reset_stats();  // the rule is about the open volume, not the counter
+  write_volume_file(orphan, VolumeHeader::kFormatVersionMajor);
+  write_volume_file(older_name(base));
+  const auto reclaim = [&] {
+    return reclaim_cache_files(dir.dir().string(),
+                               live_set({cache.get()}, true), with_orphans(0s))
+        .size();
+  };
+  CHECK(reclaim() == 1);
+  CHECK_FALSE(exists(older_name(base)));
+  CHECK(exists(orphan));
+  cache->stop();
+  REQUIRE(cache->start().has_value());  // with its lock again
+  CHECK(reclaim() == 1);
+  CHECK_FALSE(exists(orphan));
+}
+
 TEST_CASE("Links and special files are kept", "[reclaim][guard]") {
   OneOldFile t;
   const std::string target = t.dir.path("precious");
@@ -1159,6 +1188,72 @@ TEST_CASE("Windows: start() retries past a reclaimer's exclusive handle",
   CloseHandle(alone);
   starter.join();
   CHECK(ok);
+}
+
+TEST_CASE("Windows: start() retries past a file that is being deleted",
+          "[reclaim][retry]") {
+  TempCacheDir dir;
+  const std::string base = dir.path();
+  started_cache(base)->stop();
+  HANDLE last =
+      create_file_utf8(live_name(base), GENERIC_READ | DELETE,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL);
+  REQUIRE(last != INVALID_HANDLE_VALUE);
+  // The classic disposition: the name stays, and refuses every open, until
+  // the last handle closes.
+  FILE_DISPOSITION_INFO info{};
+  info.DeleteFile = TRUE;
+  REQUIRE(SetFileInformationByHandle(last, FileDispositionInfo, &info,
+                                     sizeof(info)) != 0);
+  auto cache = make_cache(base);
+  const auto began = std::chrono::steady_clock::now();
+  const auto refused = cache->start();
+  CHECK(std::chrono::steady_clock::now() - began >= 90ms);
+  REQUIRE_FALSE(refused.has_value());
+  CHECK(refused.error() == CacheError::IoError);
+  std::atomic<bool> ok{false};
+  std::thread starter([&] { ok = cache->start().has_value(); });
+  std::this_thread::sleep_for(30ms);
+  CloseHandle(last);
+  starter.join();
+  CHECK(ok);
+}
+
+TEST_CASE("Windows: a file that may not be written still fails as IoError",
+          "[reclaim][retry]") {
+  TempCacheDir dir;
+  const std::string base = dir.path();
+  started_cache(base)->stop();
+  const fs::path file = utf8_to_path(live_name(base));
+  REQUIRE(SetFileAttributesW(file.c_str(), FILE_ATTRIBUTE_READONLY) != 0);
+  auto cache = make_cache(base);
+  const auto refused = cache->start();
+  REQUIRE(SetFileAttributesW(file.c_str(), FILE_ATTRIBUTE_NORMAL) != 0);
+  REQUIRE_FALSE(refused.has_value());
+  CHECK(refused.error() == CacheError::IoError);
+}
+
+TEST_CASE("Windows: a live file is kept whatever the case of its name",
+          "[reclaim][guard]") {
+  // Nobody has the file open, so only the comparison of names keeps it.
+  TempCacheDir dir;
+  const std::string base = dir.path();
+  const std::string file = live_name(base);
+  write_volume_file(file, VolumeHeader::kFormatVersionMajor);
+  std::string name = path_to_utf8(utf8_to_path(file).filename());
+  std::transform(name.begin(), name.end(), name.begin(), [](char c) {
+    return c >= 'a' && c <= 'z' ? static_cast<char>(c - 'a' + 'A') : c;
+  });
+  ReclaimLiveVolume live;
+  live.configured_path = base;
+  live.file_path = dir.path(name);
+  CHECK(reclaim_directory(dir.dir().string(), {live}, true, with_orphans())
+            .empty());
+  CHECK(exists(file));
+  live.file_path = dir.path("elsewhere.dat");
+  CHECK(reclaim_directory(dir.dir().string(), {live}, true, with_orphans())
+            .size() == 1);
 }
 
 TEST_CASE("Windows: a file with a view still mapped is kept",

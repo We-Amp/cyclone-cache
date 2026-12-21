@@ -578,7 +578,8 @@ enum {
  * Applies a reclaim policy to a cache (CacheConfig::reclaim_policy).
  * cyclone_cache_create() also starts the cache, so the policy takes effect in
  * this call: CYCLONE_RECLAIM_SUPERSEDED removes the old files once, before it
- * returns, and prints one line per file on stderr.  Call it right after
+ * returns, and prints one line per file on stderr.  Each call with it runs
+ * another pass, also when the policy was set before.  Call it right after
  * cyclone_cache_create(), and only for a directory used by this cache alone
  * (or by caches configured with the same sizes).  Not a CycloneCacheConfig
  * field, so that a caller built against another header version can never turn

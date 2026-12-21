@@ -47,7 +47,10 @@ struct LiveSet {
 };
 
 struct ReclaimOptions {
-  // Also remove orphans (ReclaimClass::kOrphan).  Off by default.
+  // Also remove orphans (ReclaimClass::kOrphan).  Off by default.  Ignored
+  // while a cache of the live set has a volume open without its lifetime lock
+  // (CacheStats::lock_degraded_opens): other caches there may be open the same
+  // way, where no lock shows them.
   bool include_orphans = false;
   // With an incomplete live set, an orphan is removed only when it has not
   // been written for this long.  0 waives the age check; a live set without

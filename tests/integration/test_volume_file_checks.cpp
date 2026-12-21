@@ -143,7 +143,7 @@ TEST_CASE("Volume open refuses a file owned by another user than the owner",
 }
 
 TEST_CASE("Volume open as root gives a root-owned volume to the owner",
-          "[volume][volume_file]") {
+          "[volume][volume_file][root]") {
   if (::geteuid() != 0) {
     SKIP("needs root");
   }

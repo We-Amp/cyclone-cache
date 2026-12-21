@@ -483,6 +483,8 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Turn it on only where the directory belongs to this cache. Two servers
     sharing one directory with different sizes or versions remove each other's
     files while the other is stopped: give each its own path.
+  - An older version that starts at the same moment in the same directory may
+    fail to start once.
   - A rollback with the policy on also removes the newer version's files, so
     the older version starts cold.
   - New `CacheStats::reclaimed_bytes` and `CacheStats::lock_degraded_opens`,
