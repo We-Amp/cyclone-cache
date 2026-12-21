@@ -626,6 +626,7 @@ struct SeamReset {
     Volume::s_reclaim_hook_for_test.store(nullptr);
     Volume::s_reclaim_fs_magic_for_test.store(0);
     Volume::s_shared_lock_failures_for_test.store(0);
+    Volume::s_init_lock_wait_ms_for_test.store(0);
   }
 };
 
@@ -1027,6 +1028,80 @@ TEST_CASE("start() never retries a reset refused for a live peer",
   REQUIRE_FALSE(started.has_value());
   CHECK(started.error() == CacheError::ResetRefusedLivePeer);
   CHECK(opens_so_far() - before == 1);
+}
+
+TEST_CASE("start() waits a limited time for another opener",
+          "[reclaim][retry]") {
+  const SeamReset reset;
+  TempCacheDir dir;
+  started_cache(dir.path())->stop();
+  auto cache = make_cache(dir.path());
+  const int before = opens_so_far();
+
+  SECTION("a lasting one fails the start, once, without going ahead") {
+    Volume::s_init_lock_wait_ms_for_test.store(150);
+    const HeldLock opening(live_name(dir.path()), kInitByte, F_WRLCK);
+    REQUIRE(opening.held());
+    const auto began = std::chrono::steady_clock::now();
+    const auto refused = cache->start();
+    CHECK(std::chrono::steady_clock::now() - began >= 150ms);
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error() == CacheError::Timeout);
+    CHECK(opens_so_far() - before == 1);  // not one of the retried failures
+  }
+  SECTION("after a refused start, the next one succeeds") {
+    Volume::s_init_lock_wait_ms_for_test.store(20);
+    {
+      const HeldLock opening(live_name(dir.path()), kInitByte, F_WRLCK);
+      REQUIRE(opening.held());
+      REQUIRE_FALSE(cache->start().has_value());
+    }
+    CHECK(cache->start().has_value());
+  }
+  SECTION("a passing one is waited for") {
+    std::atomic<bool> ok{false};
+    std::thread starter;
+    {
+      const HeldLock opening(live_name(dir.path()), kInitByte, F_WRLCK);
+      REQUIRE(opening.held());
+      starter = std::thread([&] { ok = cache->start().has_value(); });
+      std::this_thread::sleep_for(50ms);
+      CHECK_FALSE(ok);
+    }
+    starter.join();
+    CHECK(ok);
+    CHECK(opens_so_far() - before == 1);
+  }
+  SECTION("the retries share the limit") {
+    // Every attempt waits 100 ms and then fails for a reason that is retried.
+    Volume::s_init_lock_wait_ms_for_test.store(250);
+    const std::string file = live_name(dir.path());
+    const HeldLock probing(file, kLifetimeByte, F_WRLCK);
+    REQUIRE(probing.held());
+    std::atomic<bool> done{false};
+    std::atomic<bool> holding{false};
+    std::thread openers([&] {
+      while (!done) {
+        {
+          const HeldLock opening(file, kInitByte, F_WRLCK);
+          if (opening.held()) {
+            holding = true;
+            std::this_thread::sleep_for(100ms);
+          }
+        }
+        std::this_thread::sleep_for(10ms);  // lets the attempt through
+      }
+    });
+    while (!holding) {
+      std::this_thread::sleep_for(1ms);
+    }
+    const auto refused = cache->start();
+    done = true;
+    openers.join();
+    REQUIRE_FALSE(refused.has_value());
+    CHECK(refused.error() == CacheError::Timeout);
+    CHECK(opens_so_far() - before < 6);
+  }
 }
 
 TEST_CASE("start() on a lifetime lock call that fails", "[reclaim][retry]") {

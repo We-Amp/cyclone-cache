@@ -503,10 +503,16 @@ std::optional<SmallTierSizes> compute_small_tier_sizes(
 // refused for a live peer, is returned at once.  The last attempt accepts an
 // open without the lifetime lock when the lock call keeps failing with an
 // error that proves nothing: a cache without it is better than no cache.
+//
+// All attempts at one volume share one deadline for the wait on other openers
+// (Volume::kInitLockWait), and running into it is not retried.  So other
+// processes can delay the start by at most that and the five pauses, per
+// volume.
 constexpr int kOpenRetries = 5;
 constexpr std::chrono::milliseconds kOpenRetryDelay{20};
 
 std::expected<void, CacheError> open_with_retries(Volume &volume) {
+  volume.set_init_lock_deadline(Volume::next_init_lock_deadline());
   for (int left = kOpenRetries;; --left) {
     volume.set_unlocked_open_on_ambiguous_lock(left == 0);
     auto result = volume.open();

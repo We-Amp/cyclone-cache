@@ -607,7 +607,7 @@ struct CacheConfig {
 
 struct VolumeConfig {
   std::string path;
-  size_t size = 0;             // 0 = use the existing file's size
+  size_t size = 0;             // 0 = use the existing volume's size
   size_t stripe_size = 0;      // 0 = auto (32 MB granularity, ≤16 stripes); explicit ≥128 MB
   bool   sync_on_write = false;
   bool   auto_reset_on_incompatible = true;   // false ⇒ IncompatibleVersion instead of a reset

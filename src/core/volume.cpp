@@ -328,12 +328,13 @@ constexpr std::array<std::byte, Volume::kTailFillPage> kZeroPage{};
 // distinct past-EOF bytes (real volume I/O never reaches them):
 //
 //   * INIT lock (kInitLockByte): EXCLUSIVE, held only across open_locked() to
-//     serialize concurrent openers.  A non-creator blocks until the
-//     creator finished initializing (ftruncate -> reset() -> init_stripes()),
-//     or the creator died -- the kernel drops the lock on the LAST close of the
-//     OFD, so a creator crash cannot wedge future openers; the next opener then
-//     repairs the partial state under this lock (reset() publishes the header
-//     LAST, so a torn init reads as a missing header => rerun reset()).
+//     serialize concurrent openers.  A non-creator waits (up to
+//     Volume::kInitLockWait) until the creator finished initializing (ftruncate
+//     -> reset() -> init_stripes()), or the creator died -- the kernel drops
+//     the lock on the LAST close of the OFD, so a creator crash cannot wedge
+//     future openers; the next opener then repairs the partial state under this
+//     lock (reset() publishes the header LAST, so a torn init reads as a
+//     missing header => rerun reset()).
 //
 //   * LIFETIME lock (kLifetimeLockByte): SHARED, held for the whole life of an
 //     open Volume.  A would-be resetter first PROBES it exclusively
@@ -586,25 +587,30 @@ LockResult ofd_lock(int fd, int cmd, int type, std::uint64_t byte) {
 }
 #endif  // !_WIN32
 
-// Acquire the EXCLUSIVE init lock (blocking).  Returns how it was taken so the
-// matching release can undo the right lock family (None on failure).
-InitLockKind acquire_init_lock(int fd) {
+// One attempt at the EXCLUSIVE init lock, without waiting.  `kind`: how it was
+// taken, so that the matching release undoes the right lock family (None
+// unless Acquired).
+LockResult try_init_lock(int fd, InitLockKind& kind) {
+  kind = InitLockKind::None;
 #ifdef _WIN32
   HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
   if (handle == INVALID_HANDLE_VALUE) {
-    return InitLockKind::None;
+    return LockResult::Unsupported;
   }
   OVERLAPPED ov = lock_overlapped(kInitLockByte);
-  return LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &ov) != 0
-             ? InitLockKind::Ofd  // (Windows: single kind; value unused)
-             : InitLockKind::None;
-#else
-  LockResult r = ofd_lock(fd, F_OFD_SETLKW, F_WRLCK, kInitLockByte);
-  if (r == LockResult::Acquired) {
-    return InitLockKind::Ofd;
+  if (LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0,
+                 1, 0, &ov) == 0) {
+    return classify_lock_win32(GetLastError());
   }
+  kind = InitLockKind::Ofd;  // (Windows: single kind; value unused)
+  return LockResult::Acquired;
+#else
+  const LockResult r = ofd_lock(fd, F_OFD_SETLK, F_WRLCK, kInitLockByte);
   if (r != LockResult::Unsupported) {
-    return InitLockKind::None;  // genuine error (should not happen for SETLKW)
+    if (r == LockResult::Acquired) {
+      kind = InitLockKind::Ofd;
+    }
+    return r;
   }
   // OFD locks unavailable on this fs: fall back to whole-file flock so
   // the init-lock serialization still holds.  Safe because the lifetime gate
@@ -612,10 +618,34 @@ InitLockKind acquire_init_lock(int fd) {
   // fight.
   int rc = 0;
   do {
-    rc = ::flock(fd, LOCK_EX);
+    rc = ::flock(fd, LOCK_EX | LOCK_NB);
   } while (rc != 0 && errno == EINTR);
-  return rc == 0 ? InitLockKind::Flock : InitLockKind::None;
+  if (rc == 0) {
+    kind = InitLockKind::Flock;
+    return LockResult::Acquired;
+  }
+  return errno == EWOULDBLOCK ? LockResult::Conflict : LockResult::Unsupported;
 #endif
+}
+
+// Acquires the init lock, waiting for another opener until `deadline` at the
+// latest.  Conflict: still held by then.  Unsupported: it cannot be taken at
+// all.  Polls, because a blocking lock call cannot be given a limit; the pause
+// between two attempts grows to 5 ms, so that a short wait stays short and a
+// long one costs nothing.
+LockResult acquire_init_lock(int fd, InitLockKind& kind,
+                             std::chrono::steady_clock::time_point deadline) {
+  constexpr std::chrono::microseconds kLongestPause{5000};
+  std::chrono::microseconds pause{100};
+  for (;;) {
+    const LockResult r = try_init_lock(fd, kind);
+    if (r != LockResult::Conflict ||
+        std::chrono::steady_clock::now() >= deadline) {
+      return r;
+    }
+    std::this_thread::sleep_for(pause);
+    pause = std::min(pause * 2, kLongestPause);
+  }
 }
 
 void release_init_lock(int fd, InitLockKind kind) {
@@ -2567,6 +2597,16 @@ std::expected<void, CacheError> check_volume_file(int fd,
 }  // namespace
 #endif
 
+std::chrono::steady_clock::time_point Volume::next_init_lock_deadline() {
+  std::chrono::milliseconds limit = kInitLockWait;
+#ifdef CYCLONE_TEST_SEAMS
+  if (const int ms = s_init_lock_wait_ms_for_test.load(); ms != 0) {
+    limit = std::chrono::milliseconds(ms);
+  }
+#endif
+  return std::chrono::steady_clock::now() + limit;
+}
+
 std::expected<void, CacheError> Volume::open() {
   _last_open_retry = OpenRetry::kNone;
   if (_fd >= 0) {
@@ -2676,8 +2716,9 @@ std::expected<void, CacheError> Volume::open() {
   // the shared directory underneath the creator's live mmap, race
   // MmapDirectory::init against the creator's zero-fill, or fstat a 0-byte
   // file.  Hold an exclusive lock across the whole validate + initialize
-  // sequence: the creator initializes under the lock, non-creators block
-  // until it is done and then observe a fully initialized volume.
+  // sequence: the creator initializes under the lock, non-creators wait
+  // until it is done and then observe a fully initialized volume.  The wait
+  // is bounded (kInitLockWait); an opener that runs into the bound fails.
   //
   // Crash safety: the kernel releases the lock when its holder exits or
   // crashes, so a creator dying mid-init cannot wedge future openers.  The
@@ -2693,9 +2734,19 @@ std::expected<void, CacheError> Volume::open() {
     hook();
   }
 #endif
-  const InitLockKind init_lock = acquire_init_lock(_fd);
-  if (init_lock == InitLockKind::None) {
+  InitLockKind init_lock = InitLockKind::None;
+  const LockResult locked = acquire_init_lock(
+      _fd, init_lock, _init_lock_deadline.value_or(next_init_lock_deadline()));
+  if (locked != LockResult::Acquired) {
     close();
+    if (locked == LockResult::Conflict) {
+      // Never go ahead without the lock: its holder may be writing the layout.
+      std::fprintf(stderr,
+                   "cyclone: not using volume %s: gave up waiting for another "
+                   "process that is opening it\n",
+                   _config.path.c_str());
+      return make_unexpected(CacheError::Timeout);
+    }
     return make_unexpected(CacheError::IoError);
   }
 
@@ -2732,8 +2783,21 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
   }
 
   const bool unsized = _config.size == 0;
-  if (unsized) {
-    _config.size = st.st_size;
+  if (unsized && st.st_size > 0) {
+    // The volume's size is the one its creator recorded, not the length of
+    // the file: the layout and the memory for the directories follow from it.
+    // A file without a valid header, or shorter than it says, is not a volume
+    // to attach to, and an opener without a size has no layout to give it.
+    const auto header = read_header();
+    if (!header || header->volume_size > static_cast<uint64_t>(st.st_size)) {
+      std::fprintf(stderr,
+                   "cyclone: not using volume %s, opened without a size: it "
+                   "has no valid volume header, or is shorter than its header "
+                   "says\n",
+                   _config.path.c_str());
+      return make_unexpected(CacheError::Corrupted);
+    }
+    _config.size = static_cast<size_t>(header->volume_size);
   }
 
   if (_config.size == 0 ||

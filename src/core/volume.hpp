@@ -1706,7 +1706,25 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // error (see above).  Cleared on every open().
   [[nodiscard]] bool lock_degraded_open() const { return _lock_degraded_open; }
 
+  // How long an open waits at most for other processes that are opening the
+  // same volume (the init lock).  They hold it while they check the volume,
+  // which takes about a millisecond, or initialize it: zero every directory
+  // and sync the file.  With automatic stripes that is at most about 3 GB
+  // (volumes of 1 TiB and up): about a second on an SSD, and within this limit
+  // at 25 MB/s.  After it, open() fails with CacheError::Timeout.
+  static constexpr std::chrono::seconds kInitLockWait{120};
+  // The point in time kInitLockWait from now.
+  [[nodiscard]] static std::chrono::steady_clock::time_point
+  next_init_lock_deadline();
+  // Waits until `deadline` instead of kInitLockWait from each open().
+  // Cache::start() gives all its attempts at one volume the same deadline.
+  void set_init_lock_deadline(std::chrono::steady_clock::time_point deadline) {
+    _init_lock_deadline = deadline;
+  }
+
 #ifdef CYCLONE_TEST_SEAMS
+  // Nonzero: replaces kInitLockWait.
+  static inline std::atomic<int> s_init_lock_wait_ms_for_test{0};
   // TEST-SEAM BUILDS ONLY.  While s_shared_lock_failures_for_test is
   // nonzero, each shared lifetime-lock acquire fails with errno
   // s_shared_lock_errno_for_test (POSIX) and decrements it.
@@ -1970,6 +1988,8 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // gate exclusively).
   OpenRetry _last_open_retry = OpenRetry::kNone;
   bool _unlocked_open_on_ambiguous_lock = false;
+  // See set_init_lock_deadline().
+  std::optional<std::chrono::steady_clock::time_point> _init_lock_deadline;
   bool _lock_degraded_open = false;
   // See VolumeStats::whole_file_map_failed.  A GAUGE: cleared on every open().
   std::atomic<bool> _whole_file_map_failed{false};

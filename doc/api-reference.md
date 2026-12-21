@@ -74,7 +74,8 @@ Adds a storage volume to the cache.
 **Parameters:**
 - `config`: Volume configuration, or
 - `path`: Path to cache file
-- `size`: Size in bytes (0 = use file size). An open with size 0 never
+- `size`: Size in bytes (0 = use the size of the existing volume, from its
+  header). An open with size 0 never
   creates a volume and never resets a valid one: `start()` fails with
   `InvalidConfiguration` if the file's process mode, eviction mode or layout
   is not this cache's
@@ -89,6 +90,10 @@ std::expected<void, CacheError> start();
 ```
 
 Starts the cache, initializing all volumes and enabling operations.
+
+Fails with `CacheError::Timeout` when other processes keep a volume from being
+opened for two minutes, and with `CacheError::Corrupted` when a volume added
+with size 0 has no valid header. See [multi-process.md](multi-process.md).
 
 ```cpp
 void stop();
@@ -1361,7 +1366,7 @@ struct VolumeConfig {
     // Path to cache file (required)
     std::string path;
 
-    // Volume size in bytes (0 = use file size)
+    // Volume size in bytes (0 = use the existing volume's size)
     size_t size = 0;
 
     // Which tier this volume serves (default: Tier::kDefault).  Set

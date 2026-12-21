@@ -722,6 +722,14 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   through every retry, and is counted in `CacheStats::lock_degraded_opens`. A
   reset refused because another process uses the volume is still reported at
   once.
+- An open without a size takes the size from the volume's header instead of
+  the length of the file, so its memory use follows the volume that was
+  created. A file without a valid header, or shorter than its header says, is
+  refused with `Corrupted` and left as it is; it used to be reset.
+- `Cache::start()` waits at most two minutes per volume for other processes
+  that are opening the same volume. It used to wait without a limit. After
+  that it fails with `Timeout` and prints the reason; the volume is not
+  touched.
 - **Cache file format 10: every cache starts empty once after the
   upgrade.** Each stripe's directory is now sized from the stripe instead of
   being fixed at 16,384 buckets (65,536 entries): one bucket of four entries
