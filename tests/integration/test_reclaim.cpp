@@ -22,6 +22,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <new>
 #include <string>
 #include <thread>
 #include <utility>
@@ -36,6 +37,7 @@
 
 #ifndef _WIN32
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -868,6 +870,34 @@ TEST_CASE("A file put at the name after the lock is not removed",
   CHECK(exists(t.old_file));
 }
 
+TEST_CASE("The target of a planted link is never opened or locked",
+          "[reclaim][guard]") {
+  // The link would be kept in any case, by the checks after the locks.  But a
+  // volume elsewhere must not be locked even for a moment: its next opener
+  // would meet the lock.
+  const SeamReset reset;
+  OneOldFile t;
+  TempCacheDir elsewhere;
+  const std::string target = elsewhere.path("volume.dat");
+  write_volume_file(target);
+  g_hook_calls = 0;
+  // Called once a candidate is open and both its locks are held.
+  Volume::s_reclaim_hook_for_test.store(+[](bool before_unlink, const char*) {
+    if (!before_unlink) {
+      g_hook_calls.fetch_add(1);
+    }
+  });
+  REQUIRE(::symlink(target.c_str(), t.old_file.c_str()) == 0);
+  CHECK(t.reclaim() == 0);
+  CHECK(g_hook_calls == 0);
+  CHECK(exists(target));
+  // The same volume file under that name, not through a link, does get there.
+  REQUIRE(::unlink(t.old_file.c_str()) == 0);
+  REQUIRE(::rename(target.c_str(), t.old_file.c_str()) == 0);
+  CHECK(t.reclaim() == 1);
+  CHECK(g_hook_calls == 1);
+}
+
 TEST_CASE("Both locks are held at the unlink", "[reclaim][guard]") {
   const SeamReset reset;
   OneOldFile t;
@@ -1136,26 +1166,49 @@ TEST_CASE("start() survives another process removing its unheld file",
   const std::string base = dir.path();
   // Even children open and close a cache whose file the odd ones, which do
   // not know about it, remove as an orphan whenever they find it unheld.
+  // Neither side runs a fixed number of rounds against the other's speed: the
+  // removers go on until both openers are done, and the openers until a file
+  // was removed while they ran.
+  struct Shared {
+    std::atomic<uint64_t> removed{0};
+    std::atomic<int> openers_done{0};
+  };
+  void* const memory = ::mmap(nullptr, sizeof(Shared), PROT_READ | PROT_WRITE,
+                              MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  REQUIRE(memory != MAP_FAILED);
+  auto* const shared = new (memory) Shared;
+  const auto deadline = std::chrono::steady_clock::now() + 60s;
+  const auto in_time = [&] {
+    return std::chrono::steady_clock::now() < deadline;
+  };
+  // What the openers saw removed before they stopped.
   const uint64_t removed = sum_over_processes(4, [&](int i) -> uint64_t {
-    uint64_t count = 0;
     if (i % 2 == 0) {
-      for (int round = 0; round < 60; ++round) {
-        auto cache = child_cache(base, kLiveSize, ReclaimPolicy::kOff);
-        if (!cache || !exists(live_name(base))) {
-          return UINT64_MAX;
+      uint64_t seen = 0;
+      for (int round = 0; (round < 60 || seen == 0) && in_time(); ++round) {
+        {
+          auto cache = child_cache(base, kLiveSize, ReclaimPolicy::kOff);
+          if (!cache || !exists(live_name(base))) {
+            seen = UINT64_MAX;
+            break;
+          }
         }
+        std::this_thread::sleep_for(200us);  // unheld, unless by the other
+        seen = shared->removed.load();
       }
-      return 0;
+      shared->openers_done.fetch_add(1);
+      return seen;
     }
     ReclaimOptions options = with_orphans(0s);
     options.extra_base_stems = {"cyclone.dat"};
-    for (int round = 0; round < 600; ++round) {
-      count +=
-          reclaim_cache_files(dir.dir().string(), LiveSet{}, options).size();
+    while (shared->openers_done.load() < 2 && in_time()) {
+      shared->removed.fetch_add(
+          reclaim_cache_files(dir.dir().string(), LiveSet{}, options).size());
       std::this_thread::sleep_for(100us);
     }
-    return count;
+    return 0;
   });
+  ::munmap(memory, sizeof(Shared));
   CHECK(removed > 0);
 }
 

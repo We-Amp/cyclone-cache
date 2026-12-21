@@ -7,6 +7,7 @@
 // volume takes a share of keys equal to its share of the space.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -161,6 +162,14 @@ TEST_CASE("Volume routing: the portable 64x64 high product is exact",
 
 TEST_CASE("Volume routing: several volumes retain as much as one",
           "[routing][integration]") {
+  // Both eviction modes, whatever the default is.  With retention, write
+  // exactly the configured space.  In flush mode a wrap empties the stripe, so
+  // at that load each stripe keeps nearly all of its keys or nearly none,
+  // depending on a few keys more or less, and the total says nothing about
+  // routing.  At 0.8 times the space no stripe wraps when the keys are spread
+  // evenly, and stripes do as soon as a part of them is left unused.
+  const bool wrap_retention = GENERATE(true, false);
+  const size_t load_percent = wrap_retention ? 100 : 80;
   namespace fs = std::filesystem;
   const fs::path dir = fs::temp_directory_path() /
                        ("cyclone_routing_" + std::to_string(VR_GETPID()));
@@ -174,6 +183,7 @@ TEST_CASE("Volume routing: several volumes retain as much as one",
     fs::create_directories(dir);
     CacheConfig cfg;
     cfg.ram_cache_size = 0;
+    cfg.wrap_retention = wrap_retention;
     auto cache = Cache::create(cfg).value();
     for (size_t v = 0; v < volumes; ++v) {
       REQUIRE(
@@ -183,7 +193,7 @@ TEST_CASE("Volume routing: several volumes retain as much as one",
               .has_value());
     }
     REQUIRE(cache->start().has_value());
-    const size_t objects = kTotal / kObject;  // 1.0x the configured space
+    const size_t objects = kTotal / kObject * load_percent / 100;
     for (size_t i = 0; i < objects; ++i) {
       auto w = cache->write_sync(nth_key(i), payload.size());
       REQUIRE(w.has_value());
@@ -206,8 +216,8 @@ TEST_CASE("Volume routing: several volumes retain as much as one",
   REQUIRE(one > 0);
   for (const size_t volumes : {size_t{2}, size_t{4}}) {
     const size_t many = retained(volumes);
-    INFO("one volume kept " << one << ", " << volumes << " volumes kept "
-                            << many);
+    INFO("wrap retention " << wrap_retention << ": one volume kept " << one
+                           << ", " << volumes << " volumes kept " << many);
     CHECK(many * 10 >= one * 9);
   }
 }
