@@ -29,6 +29,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <chrono>
+#include <cstddef>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -533,7 +534,199 @@ TEST_CASE(
   });
   REQUIRE(creator->start().has_value());
   REQUIRE(ran);
+  // Reset like any other invalid volume: through the live-peer gate.
+  CHECK(creator->stats().resets_gate_verified == 1);
   put(*creator, "key");
   CHECK(has(*creator, "key"));
   CHECK(read_major(file) == VolumeHeader::kFormatVersionMajor);
+}
+
+// =============================================================================
+// An unsized opener whose settings are not the file's
+// =============================================================================
+// An unsized opener takes the newest file of the format, whatever settings it
+// was created with.  It neither chose the file nor sized it, so on a mismatch
+// it is refused and the volume stays as it is, with or without a live peer.
+
+namespace {
+
+CacheConfig config_for(bool multi_process) {
+  CacheConfig c;
+  if (multi_process) {
+    c.set_multi_process(0, 1);
+  }
+  c.set_ram_cache_size(0);
+  return c;
+}
+
+std::string file_bytes(const std::string& file) {
+  std::string bytes(std::filesystem::file_size(file), '\0');
+  std::ifstream f(file, std::ios::in | std::ios::binary);
+  f.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+  REQUIRE(f.good());
+  return bytes;
+}
+
+void check_refused(Cache& cache) {
+  // Twice: a refused open must not turn the next one into a sized one.
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    const auto started = cache.start();
+    REQUIRE_FALSE(started.has_value());
+    CHECK(started.error() == CacheError::InvalidConfiguration);
+  }
+}
+
+}  // namespace
+
+TEST_CASE(
+    "reset gate: an unsized opener with other settings than the volume's "
+    "is refused and changes nothing",
+    "[reset-gate-spawn][multiprocess][open]") {
+  TempCacheDir tmp;
+  const std::string path = tmp.path();
+  CacheConfig owner_config = config_for(true);
+  CacheConfig other_config = config_for(true);
+  VolumeConfig other_volume;
+  other_volume.path = path;
+  // Resets switched off or not: the answer is the same.
+  other_volume.auto_reset_on_incompatible = GENERATE(true, false);
+  CAPTURE(other_volume.auto_reset_on_incompatible);
+  size_t size = kVolSize;
+
+  SECTION("multi-process volume, single-process opener") {
+    other_config = config_for(false);
+  }
+  SECTION("single-process volume, multi-process opener") {
+    owner_config = config_for(false);
+  }
+  SECTION("wrap retention on, opener has it off") {
+    size = size_t{64} * 1024 * 1024;
+    owner_config.wrap_retention = true;
+    other_config.wrap_retention = false;
+  }
+  SECTION("wrap retention off, opener has it on") {
+    owner_config.wrap_retention = false;
+    other_config.wrap_retention = true;
+  }
+  SECTION("another stripe layout") {
+    size = size_t{64} * 1024 * 1024;  // two stripes
+    other_volume.stripe_size = size_t{128} * 1024 * 1024;
+  }
+
+  auto owner = make_cache(owner_config, path, size);
+  REQUIRE(owner->start().has_value());
+  put(*owner, "key");
+  const std::string file = owner->volume_files()[0].file_path;
+
+  auto created = Cache::create(other_config);
+  REQUIRE(created.has_value());
+  Cache& other = **created;
+  REQUIRE(other.add_volume(other_volume).has_value());
+  REQUIRE(other.volume_files()[0].file_path == file);
+
+  // Beside the owner.
+  check_refused(other);
+  CHECK(has(*owner, "key"));
+  put(*owner, "after");
+  CHECK(has(*owner, "after"));
+
+  // With nobody holding the file.
+  owner->stop();
+  const std::string before = file_bytes(file);
+  check_refused(other);
+  CHECK((file_bytes(file) == before));
+}
+
+TEST_CASE(
+    "reset gate: an owner that restarts keeps its entries when a misconfigured "
+    "unsized opener starts in between",
+    "[reset-gate-spawn][multiprocess][open]") {
+  TempCacheDir tmp;
+  const std::string path = tmp.path();
+  constexpr int kKeys = 1000;
+  const auto key = [](int i) { return "key-" + std::to_string(i); };
+  {
+    auto daemon = make_cache(config_for(true), path, kVolSize);
+    REQUIRE(daemon->start().has_value());
+    for (int i = 0; i < kKeys; ++i) {
+      put(*daemon, key(i));
+    }
+    daemon->stop();
+  }
+
+  auto peer = make_cache(config_for(false), path, 0);
+  check_refused(*peer);
+
+  auto daemon = make_cache(config_for(true), path, kVolSize);
+  REQUIRE(daemon->start().has_value());
+  CHECK(daemon->stats().resets_gate_verified == 0);
+  int found = 0;
+  for (int i = 0; i < kKeys; ++i) {
+    found += has(*daemon, key(i)) ? 1 : 0;
+  }
+  CHECK(found == kKeys);
+}
+
+TEST_CASE(
+    "reset gate: a sized opener still resets a file whose recorded process "
+    "mode is not its own",
+    "[reset-gate-spawn][multiprocess][open]") {
+  TempCacheDir tmp;
+  const std::string path = tmp.path();
+  const std::string file = create_populated_volume(path, 1);
+  {
+    // As an unsized single-process opener of an earlier version left it.
+    std::fstream f(file, std::ios::in | std::ios::out | std::ios::binary);
+    REQUIRE(f.is_open());
+    f.seekp(offsetof(VolumeHeader, mmap_directory));
+    f.put('\0');
+    REQUIRE(f.good());
+  }
+  auto cache = make_cache(mp_config(), path, kVolSize);
+  REQUIRE(cache->start().has_value());
+  CHECK(cache->stats().resets_gate_verified == 1);
+  CHECK_FALSE(has(*cache, "gate-key-0"));
+  put(*cache, "new");
+  CHECK(has(*cache, "new"));
+}
+
+TEST_CASE(
+    "reset gate: an unsized opener of the same process mode attaches "
+    "without a reset",
+    "[reset-gate-spawn][multiprocess][open]") {
+  TempCacheDir tmp;
+  const std::string path = tmp.path();
+
+  SECTION("multi-process, beside the owner") {
+    auto owner = make_cache(config_for(true), path, kVolSize);
+    REQUIRE(owner->start().has_value());
+    put(*owner, "first");
+    auto peer = make_cache(config_for(true), path, 0);
+    REQUIRE(peer->start().has_value());
+    CHECK(peer->stats().resets_gate_verified == 0);
+    CHECK(has(*peer, "first"));
+    put(*peer, "second");
+    CHECK(has(*owner, "second"));
+    CHECK(has(*owner, "first"));
+  }
+  SECTION("multi-process, after the owner") {
+    auto owner = make_cache(config_for(true), path, kVolSize);
+    REQUIRE(owner->start().has_value());
+    put(*owner, "first");
+    owner->stop();
+    auto peer = make_cache(config_for(true), path, 0);
+    REQUIRE(peer->start().has_value());
+    CHECK(peer->stats().resets_gate_verified == 0);
+    CHECK(has(*peer, "first"));
+  }
+  SECTION("single-process, after the owner") {
+    auto owner = make_cache(config_for(false), path, kVolSize);
+    REQUIRE(owner->start().has_value());
+    owner->stop();
+    auto peer = make_cache(config_for(false), path, 0);
+    REQUIRE(peer->start().has_value());
+    CHECK(peer->stats().resets_gate_verified == 0);
+    put(*peer, "key");
+    CHECK(has(*peer, "key"));
+  }
 }

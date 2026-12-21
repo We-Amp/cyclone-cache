@@ -192,7 +192,10 @@ struct VolumeHeader {
   uint32_t directory_buckets =
       0;  // Directory buckets per stripe (v3+).  Authoritative since v10:
           // an open whose derived count disagrees resets (multi-process).
-  uint8_t mmap_directory = 0;  // 1 if using mmap'd directory (v3+)
+  uint8_t mmap_directory = 0;  // 1 if using mmap'd directory (v3+).
+                               // Authoritative: an open in the other process
+                               // mode resets through the live-peer gate, or
+                               // is refused if it has no configured size.
   uint8_t reserved0[3] = {};   // pad so stripe_count is 8-byte aligned
   uint64_t stripe_count = 0;   // Persisted derived stripe count (v5+); 0 =
                                // unrecorded (pre-v5).  Authoritative: an
@@ -200,9 +203,10 @@ struct VolumeHeader {
   // Eviction mode, written at creation and AUTHORITATIVE: 0 = flush (wrap
   // retention off, and every file written before the field existed);
   // otherwise wrap retention with this volume's base chunk count N.  An open
-  // whose configured mode disagrees resets through the live-peer gate, so a
-  // retaining and a flushing process never run on one ring (the mode is NOT
-  // in the filename: explicit paths and the unsized resolver bypass it).
+  // whose configured mode disagrees resets through the live-peer gate (or is
+  // refused if it has no configured size), so a retaining and a flushing
+  // process never run on one ring (the mode is NOT in the filename: explicit
+  // paths and the unsized resolver bypass it).
   uint16_t retain_chunks = 0;
   uint8_t reserved[22] = {};  // Future use, zero-filled
 

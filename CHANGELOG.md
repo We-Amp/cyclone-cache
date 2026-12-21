@@ -26,6 +26,17 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   the file reset the volume even when another one had already initialized it
   and was serving from it. It now attaches to that volume like any later
   process.
+- **A process that opened a cache without a size could destroy a cache that
+  another process owns.** Such an open takes the newest cache file, but the
+  process mode the file was created in was not checked: an opener without
+  multi-process mode overwrote the entries of a multi-process cache, and the
+  reverse was possible too. An open without a size now never resets a valid
+  volume. If the file's process mode, eviction mode (`wrap_retention`) or
+  stripe layout is not the opener's, `start()` fails with
+  `InvalidConfiguration` (C API: `CYCLONE_INVALID_ARGUMENT`) and prints the
+  reason. Before, an eviction-mode or layout mismatch reset the file when no
+  other process held it, and was refused with `ResetRefusedLivePeer`
+  otherwise. Opens with a size are unchanged.
 - **A cache with more than one default volume used only part of each
   volume.** Keys were routed to a volume and to a stripe inside it by the
   same hash bits, so each volume reached only 1/gcd(volumes, stripes) of its

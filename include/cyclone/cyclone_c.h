@@ -222,7 +222,9 @@ typedef struct {
      The mode is persisted in the volume when it is CREATED.  An open whose
      mode disagrees with the file goes through the same live-peer reset gate
      as a format change: refused with CYCLONE_RESET_REFUSED_LIVE_PEER while
-     another process holds the volume, a cold reset otherwise.
+     another process holds the volume, a cold reset otherwise.  With
+     cache_size_bytes == 0 (attach to an existing volume) it is always
+     refused, with CYCLONE_INVALID_ARGUMENT.
      Every process sharing a cache must therefore pass the same value.
 
      Same trailing-field ABI note as small_tier_percent above: there is NO

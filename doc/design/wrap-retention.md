@@ -679,7 +679,9 @@ Instead:
   live-peer gate:
   - **refuse** if a live peer holds the file;
   - **cold reset** if no peer does;
-  - return **`IncompatibleVersion`** if `auto_reset_on_incompatible` is off.
+  - return **`IncompatibleVersion`** if `auto_reset_on_incompatible` is off;
+  - an open without a configured size never resets: it is refused with
+    **`InvalidConfiguration`** in every one of these cases.
 
   So a retaining process and a flushing process never run on one ring
   (test 14).

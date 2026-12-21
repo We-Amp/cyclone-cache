@@ -2731,7 +2731,8 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
     created_new = false;
   }
 
-  if (_config.size == 0) {
+  const bool unsized = _config.size == 0;
+  if (unsized) {
     _config.size = st.st_size;
   }
 
@@ -2817,8 +2818,51 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
       // any incompatible format.
       const bool mode_mismatch =
           header.retain_chunks != expected_retain_chunks();
+      // Process-mode mismatch: a multi-process volume keeps its directories
+      // in the file, a single-process one keeps them in memory and lays out
+      // its data differently, so an opener of one mode overwrites what a
+      // process of the other relies on.  Sized openers of the two modes use
+      // different files (the flag is in the fingerprint); an unsized one
+      // takes the newest file of either mode and can get here.
+      const bool process_mode_mismatch =
+          (header.mmap_directory != 0) != _mp_config.enabled;
+      // An unsized opener never resets a valid volume of this format, whether
+      // or not a peer is live.  It did not choose the file (the resolver
+      // did) and has no layout of its own, so a mismatch means its settings
+      // are wrong, not the volume: a reset would empty the cache of an owner
+      // that is only restarting, and keep that owner out while this opener
+      // runs.  A single-process volume may differ in the chunk COUNT alone
+      // (an explicit stripe_size the opener does not know); that is not
+      // another mode and has no persistent entries to lose, so it still
+      // takes the gate below.
+      if (unsized && header.is_compatible()) {
+        const char* wrong = nullptr;
+        if (process_mode_mismatch) {
+          wrong = header.mmap_directory != 0
+                      ? "it is a multi-process volume and this cache is "
+                        "configured for a single process"
+                      : "it is a single-process volume and this cache is "
+                        "configured for multiple processes";
+        } else if ((header.retain_chunks != 0) != _config.wrap_retention) {
+          wrong = header.retain_chunks != 0
+                      ? "it was created with wrap_retention on and this cache "
+                        "has it off"
+                      : "it was created with wrap_retention off and this "
+                        "cache has it on";
+        } else if (geometry_mismatch || directory_version_mismatch) {
+          wrong = "its layout is not the one this cache derives";
+        }
+        if (wrong != nullptr) {
+          std::fprintf(stderr,
+                       "cyclone: not using volume %s, opened without a size: "
+                       "%s\n",
+                       _config.path.c_str(), wrong);
+          return make_unexpected(CacheError::InvalidConfiguration);
+        }
+      }
       if (!header.is_compatible() || geometry_mismatch ||
-          directory_version_mismatch || mode_mismatch) {
+          directory_version_mismatch || mode_mismatch ||
+          process_mode_mismatch) {
         if (!_config.auto_reset_on_incompatible) {
           return make_unexpected(CacheError::IncompatibleVersion);
         }
