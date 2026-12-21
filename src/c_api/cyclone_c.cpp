@@ -471,6 +471,15 @@ static CycloneError cache_stats_impl(CycloneCacheHandle *cache,
   out->alternate_carry_bytes = s.alternate_carry_bytes;
   out->alternates_carry_dropped = s.alternates_carry_dropped;
   out->directory_read_timeouts = s.directory_read_timeouts;
+  out->default_tier_entries = s.default_tier.entries;
+  out->default_tier_bucket_full_evictions =
+      s.default_tier.bucket_full_evictions;
+  out->default_tier_tag_collision_evictions =
+      s.default_tier.tag_collision_evictions;
+  out->small_tier_entries = s.small_tier.entries;
+  out->small_tier_bucket_full_evictions = s.small_tier.bucket_full_evictions;
+  out->small_tier_tag_collision_evictions =
+      s.small_tier.tag_collision_evictions;
   return CYCLONE_OK;
 }
 

@@ -54,13 +54,14 @@ class RamCache;
 // per-volume floor.
 // LAYOUT-CONSTANT INVARIANT (fingerprint upgrade safety): kMinStripeSize,
 // kAutoStripeGranularity, kAutoStripeTarget and kStripeAlign (in volume.cpp),
-// kDirectoryEntriesPerSegment (in volume.cpp) and VolumeHeader::kSize all shape
-// the on-disk stripe/directory layout WITHOUT being visible to
-// VolumeHeader::kFormatVersionMajor.  fingerprint_cache_path()'s geohash mixes
-// only the format major plus the DERIVED geometry (num_stripes,
-// base_stripe_size, stripe_remainder); it cannot see these raw constants.  So
-// changing ANY of them silently produces a different on-disk layout under the
-// SAME fingerprint -- two incompatible layouts collide on one file and corrupt.
+// kMinDirectoryBuckets, kMaxDirectoryBuckets and directory_target_entry_bytes
+// (below) and VolumeHeader::kSize all shape the on-disk stripe/directory
+// layout WITHOUT being visible to VolumeHeader::kFormatVersionMajor.
+// fingerprint_cache_path()'s geohash mixes only the format major plus the
+// DERIVED geometry (num_stripes, base_stripe_size, stripe_remainder,
+// directory buckets); it cannot see these raw constants.  So changing ANY of
+// them silently produces a different on-disk layout under the SAME
+// fingerprint -- two incompatible layouts collide on one file and corrupt.
 // Therefore: changing any layout constant REQUIRES bumping kFormatVersionMajor.
 inline constexpr size_t kMinStripeSize =
     static_cast<const size_t>(128 * 1024 * 1024);  // 128MB
@@ -86,6 +87,38 @@ inline constexpr size_t kAutoStripeGranularity =
     static_cast<const size_t>(32 * 1024 * 1024);  // 32MB
 
 inline constexpr size_t kAutoStripeTarget = 16;
+
+// Directory capacity per stripe (format 10).  A stripe's directory has
+// buckets x Directory::kEntriesPerBucket (4) entries.  It used to be a fixed
+// 16,384 buckets (65,536 entries) whatever the stripe size, so a volume ran
+// out of entries before it ran out of space unless the mean entry was large
+// (2 KiB for a 128 MiB small-tier stripe).  The count now scales with the
+// stripe: buckets = clamp(ceil(base_stripe_size / (4 * T)),
+// kMinDirectoryBuckets, kMaxDirectoryBuckets), with T the target mean entry
+// size of the volume's tier.  A pure function of the geometry and the tier, so
+// every process derives the same count; it is mixed into the fingerprinted file
+// name and persisted in VolumeHeader::directory_buckets.  Every stripe of a
+// volume uses the base stripe size, so all directory spans are equal.
+inline constexpr size_t kMinDirectoryBuckets = 16 * 1024;
+inline constexpr size_t kMaxDirectoryBuckets = size_t{1} << 22U;
+// T: 512 bytes for the small-object tier, 4 KiB for default volumes.
+[[nodiscard]] constexpr size_t directory_target_entry_bytes(Tier tier) {
+  return tier == Tier::kSmall ? 512 : 4096;
+}
+[[nodiscard]] constexpr size_t directory_buckets_for(size_t base_stripe_size,
+                                                     Tier tier) {
+  const size_t per_bucket =
+      Directory::kEntriesPerBucket * directory_target_entry_bytes(tier);
+  const size_t wanted = (base_stripe_size + per_bucket - 1) / per_bucket;
+  return wanted < kMinDirectoryBuckets   ? kMinDirectoryBuckets
+         : wanted > kMaxDirectoryBuckets ? kMaxDirectoryBuckets
+                                         : wanted;
+}
+static_assert(directory_buckets_for(kMinStripeSize, Tier::kSmall) == 65536,
+              "a 128 MiB small-tier stripe holds 262,144 entries");
+static_assert(directory_buckets_for(64 * 1024 * 1024, Tier::kDefault) ==
+                  kMinDirectoryBuckets,
+              "a 1 GiB / 16-stripe default volume keeps the 16,384 floor");
 
 // Volume file header - stored at offset 0 of each cache file
 // Used for version compatibility detection and cache validation
@@ -138,7 +171,15 @@ struct VolumeHeader {
   //   rings behind exactly as v7 and v8 did: COLD CACHE on upgrade, and the
   //   superseded v8 file stays on disk until it is reclaimed
   //   (CacheConfig::gc_superseded_on_start, or a manual delete).
-  static constexpr uint16_t kFormatVersionMajor = 9;
+  // Version 10: the directory of each stripe is sized from the stripe
+  //   (directory_buckets_for: target mean entry 512 bytes on the small-object
+  //   tier, 4 KiB on default volumes) instead of a fixed 16,384 buckets, and
+  //   the mmap directory carries cross-process eviction counters
+  //   (MmapDirectory::kVersion 3).  A layout change: every stripe's data
+  //   offset can move.  directory_buckets below is authoritative and mixed
+  //   into the file name.  COLD CACHE on upgrade; the superseded v9 files
+  //   are removed by CacheConfig::reclaim_policy where it is enabled.
+  static constexpr uint16_t kFormatVersionMajor = 10;
   static constexpr uint16_t kFormatVersionMinor = 0;
 
   uint32_t magic = kMagic;
@@ -147,7 +188,8 @@ struct VolumeHeader {
   uint64_t creation_time = 0;  // Unix timestamp (seconds)
   uint64_t volume_size = 0;    // Configured volume size
   uint32_t directory_buckets =
-      0;                       // Number of directory buckets per stripe (v3+)
+      0;  // Directory buckets per stripe (v3+).  Authoritative since v10:
+          // an open whose derived count disagrees resets (multi-process).
   uint8_t mmap_directory = 0;  // 1 if using mmap'd directory (v3+)
   uint8_t reserved0[3] = {};   // pad so stripe_count is 8-byte aligned
   uint64_t stripe_count = 0;   // Persisted derived stripe count (v5+); 0 =
@@ -196,8 +238,12 @@ static_assert(
 // Cache::add_volume_locked.  Opt-in startup garbage-collection of the
 // SUPERSEDED files this leaves behind is available via gc_superseded_volumes
 // (below), gated on CacheConfig::gc_superseded_on_start (default off).
+//
+// `tier` selects the directory sizing (directory_buckets_for), which the
+// hash covers: the ".small" volume passes Tier::kSmall.
 std::string fingerprint_cache_path(const std::string &path, size_t size,
-                                   size_t stripe_size, bool mmap_directory);
+                                   size_t stripe_size, bool mmap_directory,
+                                   Tier tier = Tier::kDefault);
 
 // Resolution for the size < VolumeHeader::kSize (notably the size == 0
 // "open at on-disk size") mode, which has no derivable geometry to
@@ -1012,6 +1058,14 @@ struct VolumeStats {
   // Disjoint from tag_collision_evictions by construction.  PROCESS-LOCAL:
   // the writer that evicts is the one that counts.
   uint64_t bucket_full_evictions = 0;
+
+  // The same two eviction counts for the WHOLE volume file: in
+  // multi-process (mmap-directory) mode the sum of the stripes' shared
+  // counters, which every writing process adds to, so they cover all
+  // processes since the file was created; otherwise equal to the
+  // process-local counts above.  The per-tier CacheStats report these.
+  uint64_t volume_tag_collision_evictions = 0;
+  uint64_t volume_bucket_full_evictions = 0;
 
   // --- Alternate-chain shadow bound (all PROCESS-LOCAL) ------------------
   //
@@ -2610,6 +2664,10 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // Set stripe.chunks / chunk_size from the stripe's data area and this
   // volume's mode (flush: N = 1, Q = A).  Requires data_offset.
   void configure_frontier(Stripe &stripe) const;
+  // Count a commit's directory evictions: the process-local counters, and
+  // the stripe's shared counters when it has an mmap directory.
+  void count_evictions(Stripe *stripe, bool collision_evicted,
+                       bool bucket_full_evicted);
   // True iff some stripe's on-disk mmap directory carries our magic but a
   // different MmapDirectory::kVersion (pread through _fd; no mapping).
   [[nodiscard]] bool has_foreign_directory_version() const;

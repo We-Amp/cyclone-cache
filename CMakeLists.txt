@@ -209,6 +209,7 @@ if(CYCLONE_BUILD_TESTS)
     tests/integration/test_header_rmw_races.cpp
     tests/integration/test_power_loss.cpp
     tests/integration/test_small_tier.cpp
+    tests/integration/test_directory_capacity.cpp
     tests/integration/test_wrap_telemetry.cpp
     tests/integration/test_lease_pinning.cpp
     tests/integration/test_tag_collision.cpp

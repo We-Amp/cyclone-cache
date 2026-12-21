@@ -542,7 +542,7 @@ std::expected<void, CacheError> Cache::add_volume_locked(
   // mmap'd on-disk directory.
   vol_config.path = fingerprint_cache_path(
       vol_config.path, vol_config.size, vol_config.stripe_size,
-      _impl->config.multi_process_config.enabled);
+      _impl->config.multi_process_config.enabled, vol_config.tier);
   vol_config.verify_checksum_on_read = _impl->config.verify_checksum_on_read;
   // Large-document readahead threshold: configured on CacheConfig, applied
   // by the volume's disk read path (see VolumeConfig::readahead_min_bytes).
@@ -1274,6 +1274,12 @@ CacheStats Cache::stats() const {
     result.current_bytes += vs.bytes_used;
     result.stripe_count += vs.stripe_count;
     result.stripe_bytes += vs.stripe_bytes;
+    TierStats &tier = volume->config().tier == Tier::kSmall
+                          ? result.small_tier
+                          : result.default_tier;
+    tier.entries += vs.entry_count;
+    tier.bucket_full_evictions += vs.volume_bucket_full_evictions;
+    tier.tag_collision_evictions += vs.volume_tag_collision_evictions;
     result.evictions += vs.evictions;
     result.directory_syncs += vs.directory_syncs;
     result.fsyncs += vs.fsyncs;

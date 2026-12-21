@@ -90,7 +90,7 @@ std::string fp_default(const std::string &path, size_t default_size, bool mp) {
 }
 std::string fp_small(const std::string &path, size_t small_size, bool mp) {
   return fingerprint_cache_path(path + kSmallSuffix, small_size,
-                                /*stripe_size=*/kMinStripe, mp);
+                                /*stripe_size=*/kMinStripe, mp, Tier::kSmall);
 }
 
 void cleanup(const std::string &path) { remove_cache_files(path); }

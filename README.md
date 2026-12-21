@@ -738,13 +738,17 @@ probes) is documented in [include/cyclone/cyclone_c.h](include/cyclone/cyclone_c
 
 ## On-disk format
 
-Format major **v9**. Each volume file starts with a 64-byte `VolumeHeader`
+Format major **v10**. Each volume file starts with a 64-byte `VolumeHeader`
 (magic `CYLN`, format version, creation time, size); a major-version mismatch
 resets the volume (or fails with `IncompatibleVersion` when
 `auto_reset_on_incompatible = false`), a minor mismatch is compatible. File
 names are fingerprinted with the format version and geometry
-(`cache-9-<hash>.dat`), so an upgrade starts a fresh file and leaves the old
+(`cache-10-<hash>.dat`), so an upgrade starts a fresh file and leaves the old
 one on disk until `gc_superseded_on_start` (POSIX only) or you delete it.
+Each stripe's directory
+is sized from the stripe (four entries per bucket, one bucket per 2 KiB of
+stripe on the small-object tier and per 16 KiB on default volumes, at least
+16,384 buckets).
 
 Directory entry — 10 bytes, no key material:
 

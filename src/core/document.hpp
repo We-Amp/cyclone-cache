@@ -18,27 +18,30 @@ namespace cyclone {
 struct Document {
   static constexpr uint32_t kMagic = 0x5F129B14;
   static constexpr uint8_t kVersionMajor =
-      9;  // Version 6: hit_count/next_alternate_offset/last_access laid out
-          // naturally aligned so the in-place header RMW sites can store them
-          // via std::atomic_ref (kept in lockstep with
-          // VolumeHeader::kFormatVersionMajor; pre-v6 volumes auto-reset)
-          // Version 7: alternate chains are depth-bounded at write time; the
-          // bump exists to leave pre-bound chains (over-deep, possibly cyclic)
-          // behind rather than repair them.  Lockstep with
-          // VolumeHeader::kFormatVersionMajor is not ceremony: DocumentReader
-          // gates on this field, so any stray v6 document a v7 binary reaches
-          // reads as a MISS instead of a misparse.
-          // Version 8: the checksum below is CRC-32C (was CRC-32/ISO-HDLC).
-          // Pre-v8 documents would fail verification, and the fingerprinted
-          // filename (which mixes the format major) makes them invisible
-          // anyway -- consumers take a cold cache, never a misparse.
-          // Version 9: the checksum also covers the fixed header: every
-          // field that never changes after the write (see
-          // checksum_header_seed); fill_serial (formerly sync_serial) and
-          // the serial packed into next_alternate_offset bind a document to
-          // the write that filled it.  A v8 checksum covered header bytes +
-          // content only, so v8 documents would fail verification; the
-          // same fingerprinted-filename separation applies.
+      10;  // Version 6: hit_count/next_alternate_offset/last_access laid out
+           // naturally aligned so the in-place header RMW sites can store them
+           // via std::atomic_ref (kept in lockstep with
+           // VolumeHeader::kFormatVersionMajor; pre-v6 volumes auto-reset)
+           // Version 7: alternate chains are depth-bounded at write time; the
+           // bump exists to leave pre-bound chains (over-deep, possibly cyclic)
+           // behind rather than repair them.  Lockstep with
+           // VolumeHeader::kFormatVersionMajor is not ceremony: DocumentReader
+           // gates on this field, so any stray v6 document a v7 binary reaches
+           // reads as a MISS instead of a misparse.
+           // Version 8: the checksum below is CRC-32C (was CRC-32/ISO-HDLC).
+           // Pre-v8 documents would fail verification, and the fingerprinted
+           // filename (which mixes the format major) makes them invisible
+           // anyway -- consumers take a cold cache, never a misparse.
+           // Version 9: the checksum also covers the fixed header: every
+           // field that never changes after the write (see
+           // checksum_header_seed); fill_serial (formerly sync_serial) and
+           // the serial packed into next_alternate_offset bind a document to
+           // the write that filled it.  A v8 checksum covered header bytes +
+           // content only, so v8 documents would fail verification; the
+           // same fingerprinted-filename separation applies.
+           // Version 10: no document byte changed; the lockstep bump with the
+           // volume format, whose directory layout changed (directory size
+           // per stripe).
   static constexpr uint8_t kVersionMinor = 0;
 
   // Maximum alternates per cache key (bounds chain traversal).  Alias of the

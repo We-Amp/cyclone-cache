@@ -92,9 +92,10 @@ Cache File Layout (multi-process mode):
 │   ├─ Version Counters (4B per bucket)  │
 │   ├─ Directory Entries (4 entries ×    │
 │   │   10B = 40B per bucket)            │
-│   ├─ Retention Region (264 bytes,      │
+│   ├─ Retention Region (280 bytes,      │
 │   │   8-aligned): exposure gen G +     │
 │   │   64 per-chunk borrow slots (u32)  │
+│   │   + 2 shared eviction counters     │
 │   └─ Data Area (page-aligned)          │
 ├────────────────────────────────────────┤
 │ Stripe 1: ...                          │
@@ -102,8 +103,17 @@ Cache File Layout (multi-process mode):
 ```
 
 The directory region is `MmapDirectory::required_size(buckets)` bytes, rounded
-up to a page. For the default 16384 buckets that is 721 224 bytes, so the data
-area still starts 177 pages into the stripe. The retention region was added in
+up to a page. Since volume format 10 the bucket count follows the stripe:
+`clamp(ceil(base_stripe_size / (4 × T)), 16384, 2^22)`, with T, the target
+mean entry size, 512 bytes on the small-object tier and 4 KiB on default
+volumes (`directory_buckets_for` in `src/core/volume.hpp`). A 128 MiB
+small-tier stripe gets 65,536 buckets (262,144 entries); a default stripe
+below 256 MiB keeps the 16384-bucket floor, which is 721 240 bytes, so its
+data area starts 177 pages into the stripe. The count is a pure function of
+the geometry and the tier, mixed into the file name and persisted (and
+checked) in `VolumeHeader::directory_buckets`. Directory **version 3**
+appends two cross-process eviction counters to the retention region; the
+per-tier `CacheStats` report them. The retention region was added in
 directory **version 2** (`MmapDirectory::kVersion`). It holds the stripe's
 exposure generation `G = P * (N + 1) + f` and one `{generation:8, count:24}`
 borrow slot per frontier chunk. It replaces the version-1 stripe-wide borrow
@@ -599,9 +609,10 @@ with no RAM tier at all.
 **The cost: bucket granularity.** The signal is per BUCKET, not per entry. Any
 directory write to the bucket a key hashes to — an unrelated insert, an
 eviction, a collision replacement — invalidates this process's RAM copy. With
-16384 buckets per stripe and a uniform write stream of *W* directory mutations
-per second into a stripe, a RAM entry that has sat idle for *T* seconds
-survives with probability about e^(-WT/16384):
+16384 buckets per stripe (the floor; larger stripes have more) and a uniform
+write stream of *W* directory mutations per second into a stripe, a RAM entry
+that has sat idle for *T* seconds survives with probability about
+e^(-WT/16384):
 
 | W (writes/s/stripe) | T = 10 ms (hot key) | T = 1 s | T = 60 s |
 |---|---|---|---|

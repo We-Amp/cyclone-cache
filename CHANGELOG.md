@@ -470,6 +470,15 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- Per-tier statistics: `CacheStats::default_tier` and
+  `CacheStats::small_tier` (`TierStats`: `entries`, `bucket_full_evictions`,
+  `tag_collision_evictions`), and the same six values at the tail of
+  `CycloneCacheStats` (`default_tier_*`, `small_tier_*`). In multi-process
+  mode the eviction counts are kept in the shared directory, so they cover
+  every process since the volume file was created instead of one process's
+  share. `CycloneCacheStats` grows: rebuild every C consumer against this
+  header.
+
 - Fuzz targets for the asynchronous C API, HTTP metadata decoding and HTTP
   variant selection, run by the nightly fuzz job.
 - `CacheConfig::for_kv_tier()`: a static factory returning the recommended
@@ -662,6 +671,21 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   lockstep rule as the earlier tail appends).
 
 ### Changed
+
+- **Cache file format 10: every cache starts empty once after the
+  upgrade.** Each stripe's directory is now sized from the stripe instead of
+  being fixed at 16,384 buckets (65,536 entries): one bucket of four entries
+  per 2 KiB of stripe on the small-object tier and per 16 KiB on default
+  volumes, at least 16,384 and at most 4,194,304 buckets. A 128 MiB
+  small-tier stripe now holds 262,144 entries instead of 65,536, so small
+  entries no longer run out of directory slots long before the space is
+  used (measured before: 31% of 512-byte entries and 60% of 1 KiB entries
+  kept at 0.8 times the tier's size). Default volumes up to about 4 GiB keep
+  their directory size; larger ones get more entries per stripe. The
+  directory costs 44 bytes per bucket, about 2% of a small-tier stripe and
+  0.3% of a default one. File names, the volume header and the mmap
+  directory version change, so the new files sit next to the old ones;
+  remove the old ones, or let the reclaim do it where it is enabled.
 
 - The fsync of every volume after each hit-count flush cycle is now opt-in,
   through `CacheConfig::fsync_after_hit_flush` (default off; C++ only). Hit

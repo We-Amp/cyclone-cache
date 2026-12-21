@@ -74,7 +74,8 @@ TEST_CASE("VolumeHeader constants are correct", "[version]") {
   // Deliberate tripwire (see the twin assertion on Document::kVersionMajor):
   // Version 8 switches the document checksum to CRC-32C, leaving every
   // pre-v8 ring behind, and the two constants move in lockstep.
-  REQUIRE(VolumeHeader::kFormatVersionMajor == 9);
+  // Version 10 sizes each stripe's directory from the stripe.
+  REQUIRE(VolumeHeader::kFormatVersionMajor == 10);
   REQUIRE(VolumeHeader::kFormatVersionMinor == 0);
 }
 

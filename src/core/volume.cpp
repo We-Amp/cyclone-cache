@@ -713,14 +713,11 @@ void unlock_lifetime(int fd) {
 #endif
 }
 
-constexpr size_t kDirectoryEntriesPerSegment =
-    static_cast<const size_t>(16 * 1024);
-// kMinStripeSize lives in volume.hpp (shared with the small-tier sizing in
-// cache.cpp).
-// LAYOUT-CONSTANT INVARIANT: this segment count shapes the on-disk directory
-// size but is invisible to kFormatVersionMajor and to the fingerprint geohash.
-// Changing it REQUIRES bumping VolumeHeader::kFormatVersionMajor (see the full
-// invariant note next to the layout constants in volume.hpp).
+// kMinStripeSize and the directory sizing (directory_buckets_for) live in
+// volume.hpp (shared with the small-tier sizing in cache.cpp and the tests).
+// LAYOUT-CONSTANT INVARIANT: see the note next to the layout constants in
+// volume.hpp; changing any of them REQUIRES bumping
+// VolumeHeader::kFormatVersionMajor.
 
 // Single source of truth for auto/explicit stripe geometry: init_stripes()
 // lays it out, reset() stamps the count into the header, open() validates a
@@ -730,9 +727,13 @@ struct StripeGeometry {
   size_t num_stripes;
   size_t base_stripe_size;
   size_t stripe_remainder;
+  // Directory buckets of EVERY stripe (directory_buckets_for over the base
+  // stripe size): the last stripe's remainder adds none, so every directory
+  // span, and with it every data offset, is the same.
+  size_t directory_buckets;
 };
 StripeGeometry compute_stripe_geometry(size_t volume_size,
-                                       size_t explicit_stripe_size) {
+                                       size_t explicit_stripe_size, Tier tier) {
   const size_t usable_size = volume_size - VolumeHeader::kSize;
   constexpr size_t kStripeAlign = 4096;
   size_t num_stripes;
@@ -772,21 +773,21 @@ StripeGeometry compute_stripe_geometry(size_t volume_size,
       base_stripe_size = usable_size;
     }
   }
-  return {num_stripes, base_stripe_size, stripe_remainder};
+  return {num_stripes, base_stripe_size, stripe_remainder,
+          directory_buckets_for(base_stripe_size, tier)};
 }
 
 // Bytes from a stripe's start to its data area: the directory, page-rounded
 // for an mmap directory, 8-aligned for an in-memory one so document starts
 // stay 8-aligned (the v6 atomic-ref RMW requirement; DirEntry::kSize is 10).
-size_t stripe_directory_span(bool mmap_directory) {
+size_t stripe_directory_span(bool mmap_directory, size_t buckets) {
   if (mmap_directory) {
     constexpr size_t kPageSize = 4096;
-    const size_t dir_size =
-        MmapDirectory::required_size(kDirectoryEntriesPerSegment);
+    const size_t dir_size = MmapDirectory::required_size(buckets);
     return ((dir_size + kPageSize - 1) / kPageSize) * kPageSize;
   }
-  const size_t dir_area = kDirectoryEntriesPerSegment *
-                          Directory::kEntriesPerBucket * DirEntry::kSize;
+  const size_t dir_area =
+      buckets * Directory::kEntriesPerBucket * DirEntry::kSize;
   return (dir_area + 7u) & ~static_cast<size_t>(7u);
 }
 
@@ -795,16 +796,17 @@ size_t stripe_directory_span(bool mmap_directory) {
 // past the stripe end, so the capacity arithmetic underflows and every
 // write extends the file before it fails.
 bool stripe_geometry_fits(size_t volume_size, size_t explicit_stripe_size,
-                          bool mmap_directory) {
+                          bool mmap_directory, Tier tier) {
   if (volume_size <= VolumeHeader::kSize) {
     return false;
   }
   // The last stripe only ever gains the remainder, so the base stripe is
   // the smallest one.
   const StripeGeometry geom =
-      compute_stripe_geometry(volume_size, explicit_stripe_size);
+      compute_stripe_geometry(volume_size, explicit_stripe_size, tier);
   return geom.base_stripe_size >=
-         stripe_directory_span(mmap_directory) + Document::kHeaderSize;
+         stripe_directory_span(mmap_directory, geom.directory_buckets) +
+             Document::kHeaderSize;
 }
 
 // Helper function to build AlternateInfo from a document
@@ -1434,7 +1436,8 @@ std::string resolve_unsized_cache_path(const std::string& path) {
 }
 
 std::string fingerprint_cache_path(const std::string& path, size_t size,
-                                   size_t stripe_size, bool mmap_directory) {
+                                   size_t stripe_size, bool mmap_directory,
+                                   Tier tier) {
   namespace fs = std::filesystem;
   const fs::path p = utf8_to_path(path);
   const std::string stem = path_to_utf8(p.stem());
@@ -1469,7 +1472,7 @@ std::string fingerprint_cache_path(const std::string& path, size_t size,
     return path;
   }
 
-  const StripeGeometry g = compute_stripe_geometry(size, stripe_size);
+  const StripeGeometry g = compute_stripe_geometry(size, stripe_size, tier);
 
   // geohash = FNV-1a 64-bit over a CANONICAL, fixed-width, LITTLE-ENDIAN byte
   // serialization, emitted via EXPLICIT byte extraction (never memcpy a struct,
@@ -1500,6 +1503,9 @@ std::string fingerprint_cache_path(const std::string& path, size_t size,
   if (mmap_directory) {
     mix_u16_le(MmapDirectory::kVersion);
   }
+  // 7. Directory buckets per stripe (format 10): peers whose binaries size
+  // the directory differently never share a file.
+  mix_u64_le(static_cast<uint64_t>(g.directory_buckets));
 
   // Render the full u64 as 16 lowercase hex chars, most-significant nibble
   // first.
@@ -1931,7 +1937,7 @@ std::expected<void, CacheError> Volume::open() {
   // growing any file (an unsized volume is checked once its size is known).
   if (_config.size != 0 &&
       !stripe_geometry_fits(_config.size, _config.stripe_size,
-                            _mp_config.enabled)) {
+                            _mp_config.enabled, _config.tier)) {
     return make_unexpected(CacheError::InvalidArgument);
   }
   _teardown.store(false, std::memory_order_seq_cst);  // (Re)opening.
@@ -2065,7 +2071,7 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
 
   if (_config.size == 0 ||
       !stripe_geometry_fits(_config.size, _config.stripe_size,
-                            _mp_config.enabled)) {
+                            _mp_config.enabled, _config.tier)) {
     return make_unexpected(CacheError::InvalidArgument);
   }
 
@@ -2106,9 +2112,9 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
       // on-disk per-stripe directory offsets no longer line up -- reset
       // rather than read a mp directory at the wrong offset.  0 = pre-v5
       // (unrecorded); those are already caught by is_compatible() above.
-      const size_t derived_count =
-          compute_stripe_geometry(_config.size, _config.stripe_size)
-              .num_stripes;
+      const StripeGeometry derived = compute_stripe_geometry(
+          _config.size, _config.stripe_size, _config.tier);
+      const size_t derived_count = derived.num_stripes;
       // With structural-fingerprint filenames (see fingerprint_cache_path),
       // any two configs that resolve to the SAME on-disk file have IDENTICAL
       // derived geometry by construction, so a raw `volume_size != size`
@@ -2120,9 +2126,12 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
       // by is_compatible()); a nonzero disagreement means the on-disk
       // per-stripe directory offsets no longer line up -> reset rather than
       // read at the wrong offset.
+      // The persisted directory_buckets is authoritative the same way (v10):
+      // the bucket count sets every stripe's directory span and data offset.
       const bool geometry_mismatch =
           _mp_config.enabled &&
-          (header.stripe_count != 0 && header.stripe_count != derived_count);
+          ((header.stripe_count != 0 && header.stripe_count != derived_count) ||
+           header.directory_buckets != derived.directory_buckets);
       // A stripe directory of ANOTHER MmapDirectory version (valid magic,
       // wrong version) belongs to a binary whose reader protocol differs
       // from ours (v1 counts borrows in the retired header slot and never
@@ -2558,13 +2567,11 @@ std::expected<void, CacheError> Volume::reset() {
   // data_offset, and the phase-ABA positional guard rejects every stale
   // document as ahead-of-cursor.  Zeroing the whole volume would turn a reset
   // into a multi-GB write for no added safety.
-  const size_t dir_size =
-      _mp_config.enabled
-          ? MmapDirectory::required_size(kDirectoryEntriesPerSegment)
-          : kDirectoryEntriesPerSegment * DirEntry::kSize;
-
   const StripeGeometry geom =
-      compute_stripe_geometry(_config.size, _config.stripe_size);
+      compute_stripe_geometry(_config.size, _config.stripe_size, _config.tier);
+  const size_t dir_size =
+      _mp_config.enabled ? MmapDirectory::required_size(geom.directory_buckets)
+                         : geom.directory_buckets * DirEntry::kSize;
 
   // Write in 64KB chunks to avoid a single huge allocation.
   constexpr size_t kChunkSize = static_cast<const size_t>(64 * 1024);
@@ -2624,11 +2631,9 @@ std::expected<void, CacheError> Volume::reset() {
   header.format_version_minor = VolumeHeader::kFormatVersionMinor;
   header.creation_time = static_cast<uint64_t>(std::time(nullptr));
   header.volume_size = _config.size;
-  header.directory_buckets = kDirectoryEntriesPerSegment;
+  header.directory_buckets = static_cast<uint32_t>(geom.directory_buckets);
   header.mmap_directory = _mp_config.enabled ? 1 : 0;
-  const StripeGeometry reset_geom =
-      compute_stripe_geometry(_config.size, _config.stripe_size);
-  header.stripe_count = reset_geom.num_stripes;
+  header.stripe_count = geom.num_stripes;
   header.retain_chunks = expected_retain_chunks();
 
   auto write_result = write_header(header);
@@ -2645,17 +2650,22 @@ std::expected<void, CacheError> Volume::reset() {
 // The retention region (G + 64 per-chunk borrow slots) lives in the slack
 // between the mmap directory's entries and the page-rounded data offset, so
 // adding it moved no stripe's data offset.  Both numbers are on-disk format.
-static_assert(MmapDirectory::required_size(kDirectoryEntriesPerSegment) ==
-                  721224,
-              "mmap directory size (header + versions + entries + retention)");
-static_assert((MmapDirectory::required_size(kDirectoryEntriesPerSegment) +
-               4095) / 4096 ==
+// At the 16,384-bucket floor (a default stripe below ~256 MiB) the data
+// offset stays where format 9 had it.
+static_assert(MmapDirectory::required_size(kMinDirectoryBuckets) == 721240,
+              "mmap directory size (header + versions + entries + retention "
+              "+ shared counters)");
+static_assert((MmapDirectory::required_size(kMinDirectoryBuckets) + 4095) /
+                      4096 ==
                   177,
-              "the data offset must stay at 177 pages");
+              "the data offset at the bucket floor stays at 177 pages");
+static_assert(directory_buckets_for(kMaxDirectoryBuckets * 4 * 4096,
+                                    Tier::kDefault) <= UINT32_MAX,
+              "VolumeHeader::directory_buckets is 32 bits");
 
 bool Volume::has_foreign_directory_version() const {
   const StripeGeometry geom =
-      compute_stripe_geometry(_config.size, _config.stripe_size);
+      compute_stripe_geometry(_config.size, _config.stripe_size, _config.tier);
   uint64_t offset = VolumeHeader::kSize;
   std::array<std::byte, sizeof(MmapDirectory::Header)> head{};
   for (size_t i = 0; i < geom.num_stripes; ++i) {
@@ -2682,6 +2692,25 @@ bool Volume::has_foreign_directory_version() const {
     offset += stripe_size;
   }
   return false;
+}
+
+void Volume::count_evictions(Stripe* stripe, bool collision_evicted,
+                             bool bucket_full_evicted) {
+  MmapDirectory* shared = stripe->use_mmap_directory && stripe->mmap_directory
+                              ? &*stripe->mmap_directory
+                              : nullptr;
+  if (collision_evicted) {
+    _tag_collision_evictions.fetch_add(1, std::memory_order_relaxed);
+    if (shared != nullptr) {
+      shared->count_tag_collision_eviction();
+    }
+  }
+  if (bucket_full_evicted) {
+    _bucket_full_evictions.fetch_add(1, std::memory_order_relaxed);
+    if (shared != nullptr) {
+      shared->count_bucket_full_eviction();
+    }
+  }
 }
 
 void Volume::configure_frontier(Stripe& stripe) const {
@@ -2718,7 +2747,7 @@ std::expected<void, CacheError> Volume::init_stripes(bool exclusive) {
   // size is a multiple of the page size -- which is why BOTH paths page-floor
   // their base stripe size.
   const StripeGeometry geom =
-      compute_stripe_geometry(_config.size, _config.stripe_size);
+      compute_stripe_geometry(_config.size, _config.stripe_size, _config.tier);
   const size_t num_stripes = geom.num_stripes;
   const size_t base_stripe_size = geom.base_stripe_size;
   const size_t stripe_remainder = geom.stripe_remainder;
@@ -2752,8 +2781,7 @@ std::expected<void, CacheError> Volume::init_stripes(bool exclusive) {
 
     if (use_mmap_dir) {
       // Calculate directory size and map it from the file
-      size_t dir_size =
-          MmapDirectory::required_size(kDirectoryEntriesPerSegment);
+      size_t dir_size = MmapDirectory::required_size(geom.directory_buckets);
 
       // Map the directory region from the file
       auto dir_region = _mapped_file->map_region(
@@ -2764,6 +2792,17 @@ std::expected<void, CacheError> Volume::init_stripes(bool exclusive) {
 
       // Check if directory needs initialization or can be opened
       auto mmap_dir = MmapDirectory::open(*dir_region);
+      if (mmap_dir && mmap_dir->bucket_count() != geom.directory_buckets) {
+        // A directory of another size behind a header that passed the
+        // directory_buckets check (a damaged file): never adopt it, and never
+        // init() over it under a possible live peer -- same rule as a
+        // foreign version below.
+        if (!exclusive) {
+          _mapped_file->unmap_region(*dir_region);
+          return make_unexpected(CacheError::IncompatibleVersion);
+        }
+        mmap_dir.reset();
+      }
       if (!mmap_dir) {
         // Never init() over a directory another binary version is using
         // unless this opener PROVED there is no live peer: an old opener's
@@ -2775,8 +2814,7 @@ std::expected<void, CacheError> Volume::init_stripes(bool exclusive) {
           return make_unexpected(CacheError::IncompatibleVersion);
         }
         // Initialize new directory
-        auto new_dir =
-            MmapDirectory::init(*dir_region, kDirectoryEntriesPerSegment);
+        auto new_dir = MmapDirectory::init(*dir_region, geom.directory_buckets);
         if (!new_dir) {
           _mapped_file->unmap_region(*dir_region);
           return make_unexpected(CacheError::IoError);
@@ -2800,7 +2838,8 @@ std::expected<void, CacheError> Volume::init_stripes(bool exclusive) {
       stripe->mmap_directory->set_liveness(&_writer_liveness);
 
       // Data starts after directory, aligned to page size
-      stripe->data_offset = offset + stripe_directory_span(true);
+      stripe->data_offset =
+          offset + stripe_directory_span(true, geom.directory_buckets);
       configure_frontier(*stripe);
 
       // Recover write_pos from the mmap'd directory header.
@@ -2836,10 +2875,10 @@ std::expected<void, CacheError> Volume::init_stripes(bool exclusive) {
       }
     } else {
       // Use in-memory directory
-      stripe->directory =
-          std::make_unique<Directory>(kDirectoryEntriesPerSegment);
+      stripe->directory = std::make_unique<Directory>(geom.directory_buckets);
 
-      stripe->data_offset = stripe->offset + stripe_directory_span(false);
+      stripe->data_offset =
+          stripe->offset + stripe_directory_span(false, geom.directory_buckets);
       stripe->write_pos = stripe->data_offset;
       configure_frontier(*stripe);
     }
@@ -4930,11 +4969,17 @@ VolumeStats Volume::stats() const {
       _directory_read_timeouts.load(std::memory_order_relaxed);
   uint64_t last_wrap_ns = _last_wrap_time_ns.load(std::memory_order_acquire);
 
+  bool shared_evictions = false;
   for (const auto& stripe : _stripes) {
     result.entry_count += stripe->entry_count();
     result.bytes_used += stripe->write_pos - stripe->offset;
     result.stripe_bytes += stripe->size;
     if (stripe->use_mmap_directory && stripe->mmap_directory) {
+      shared_evictions = true;
+      result.volume_tag_collision_evictions +=
+          stripe->mmap_directory->shared_tag_collision_evictions();
+      result.volume_bucket_full_evictions +=
+          stripe->mmap_directory->shared_bucket_full_evictions();
       result.wrap_count += stripe->mmap_directory->shared_wrap_count();
       last_wrap_ns = std::max(
           last_wrap_ns, stripe->mmap_directory->shared_last_wrap_time_ns());
@@ -4952,6 +4997,11 @@ VolumeStats Volume::stats() const {
         }
       }
     }
+  }
+
+  if (!shared_evictions) {
+    result.volume_tag_collision_evictions = result.tag_collision_evictions;
+    result.volume_bucket_full_evictions = result.bucket_full_evictions;
   }
 
   if (last_wrap_ns != 0) {
@@ -5466,12 +5516,7 @@ std::expected<void, CacheError> Volume::commit_write_impl(
     return make_unexpected(insert_busy ? CacheError::Busy
                                        : CacheError::InternalError);
   }
-  if (collision_evicted) {
-    _tag_collision_evictions.fetch_add(1, std::memory_order_relaxed);
-  }
-  if (bucket_full_evicted) {
-    _bucket_full_evictions.fetch_add(1, std::memory_order_relaxed);
-  }
+  count_evictions(stripe, collision_evicted, bucket_full_evicted);
 
 #ifdef _WIN32
   // Windows: the data region was flushed above, but dirty mapped-view pages
@@ -5737,17 +5782,9 @@ uint16_t Volume::expected_retain_chunks() const {
     return 0;
   }
   const StripeGeometry geom =
-      compute_stripe_geometry(_config.size, _config.stripe_size);
+      compute_stripe_geometry(_config.size, _config.stripe_size, _config.tier);
   const uint64_t dir_bytes =
-      _mp_config.enabled
-          ? ((MmapDirectory::required_size(kDirectoryEntriesPerSegment) +
-              4095) /
-             4096) *
-                4096
-          : ((kDirectoryEntriesPerSegment * Directory::kEntriesPerBucket *
-                  DirEntry::kSize +
-              7) &
-             ~uint64_t{7});
+      stripe_directory_span(_mp_config.enabled, geom.directory_buckets);
   const uint64_t base = geom.base_stripe_size;
   const uint64_t area = base > dir_bytes ? base - dir_bytes : 0;
   return static_cast<uint16_t>(retention_geometry(area).chunks);
@@ -6925,12 +6962,7 @@ std::expected<void, CacheError> Volume::commit_alternate_write_once(
     return make_unexpected(insert_busy ? CacheError::Busy
                                        : CacheError::InternalError);
   }
-  if (collision_evicted) {
-    _tag_collision_evictions.fetch_add(1, std::memory_order_relaxed);
-  }
-  if (bucket_full_evicted) {
-    _bucket_full_evictions.fetch_add(1, std::memory_order_relaxed);
-  }
+  count_evictions(stripe, collision_evicted, bucket_full_evicted);
 
 #ifdef _WIN32
   // Windows: flush the directory view so sync_on_write covers the entry it
