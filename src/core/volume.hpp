@@ -1710,6 +1710,10 @@ class Volume : public std::enable_shared_from_this<Volume> {
   static inline std::atomic<int> s_shared_lock_errno_for_test{0};
   // Opens that hold a descriptor and are about to take the init lock.
   static inline std::atomic<int> s_opens_at_init_lock_for_test{0};
+  // Called once (and cleared) by the next open that has its descriptor and
+  // is about to take the init lock.
+  static inline std::atomic<void (*)()> s_before_init_lock_hook_for_test{
+      nullptr};
   // Called by reclaim_directory() for each file it has locked, before its
   // checks (false) and again just before the unlink (true).
   static inline std::atomic<void (*)(bool before_unlink, const char *name)>

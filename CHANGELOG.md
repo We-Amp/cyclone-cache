@@ -21,6 +21,11 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Processes that started at the same moment on a cache file that did not
+  exist yet could lose the first entries written.** The process that created
+  the file reset the volume even when another one had already initialized it
+  and was serving from it. It now attaches to that volume like any later
+  process.
 - **A cache with more than one default volume used only part of each
   volume.** Keys were routed to a volume and to a stripe inside it by the
   same hash bits, so each volume reached only 1/gcd(volumes, stripes) of its

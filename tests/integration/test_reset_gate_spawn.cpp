@@ -27,13 +27,18 @@
 // test in seconds, not a hung 45-minute job.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <memory>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "core/volume.hpp"
 #include "cyclone/cache.hpp"
 #include "cyclone/config.hpp"
 #include "cyclone/error.hpp"
@@ -414,4 +419,121 @@ TEST_CASE("reset gate: degraded gauge stays zero across multiple volumes",
     CHECK(stats.volumes_with_degraded_reset_gate == 0);
     (*cache)->stop();
   }
+}
+
+// =============================================================================
+// Two openers of a file that does not exist yet
+// =============================================================================
+// Creating the file and taking the init lock are two steps.  An opener that
+// arrives between them finds the empty file, can take the lock first and
+// initialize the volume; the creator must then treat the file like any other
+// existing volume, not as its own empty one.  The hook runs the second opener
+// at exactly that point, on this thread, so the order is fixed.
+
+namespace {
+
+std::function<void()> g_before_init_lock;
+
+// Run `fn` when the next open is about to take the init lock.
+class BeforeInitLock {
+ public:
+  explicit BeforeInitLock(std::function<void()> fn) {
+    g_before_init_lock = std::move(fn);
+    Volume::s_before_init_lock_hook_for_test.store(
+        +[] { g_before_init_lock(); });
+  }
+  ~BeforeInitLock() {
+    Volume::s_before_init_lock_hook_for_test.store(nullptr);
+    g_before_init_lock = nullptr;
+  }
+  BeforeInitLock(const BeforeInitLock&) = delete;
+  BeforeInitLock& operator=(const BeforeInitLock&) = delete;
+};
+
+std::unique_ptr<Cache> make_cache(const CacheConfig& config,
+                                  const std::string& path, size_t size) {
+  auto cache = Cache::create(config);
+  REQUIRE(cache.has_value());
+  REQUIRE((*cache)->add_volume(path, size).has_value());
+  return std::move(*cache);
+}
+
+void put(Cache& cache, const std::string& name) {
+  const std::vector<std::byte> data(256, std::byte{0x5A});
+  auto wh = cache.write_sync(CacheKey(name), data.size());
+  REQUIRE(wh.has_value());
+  REQUIRE(wh->write_sync(data).has_value());
+  REQUIRE(wh->close_sync().has_value());
+}
+
+bool has(Cache& cache, const std::string& name) {
+  return cache.read_sync(CacheKey(name)).has_value();
+}
+
+}  // namespace
+
+TEST_CASE(
+    "reset gate: a creator that is second to the init lock keeps the "
+    "volume the first opener initialized",
+    "[reset-gate-spawn][multiprocess][open]") {
+  TempCacheDir tmp;
+  const std::string path = tmp.path();
+  auto creator = make_cache(mp_config(), path, kVolSize);
+  auto other = make_cache(mp_config(), path, kVolSize);
+  bool ran = false;
+
+  SECTION("the first opener is still running") {
+    const BeforeInitLock hook([&] {
+      ran = true;
+      REQUIRE(other->start().has_value());
+      put(*other, "first");
+    });
+    REQUIRE(creator->start().has_value());
+    REQUIRE(ran);
+    CHECK(has(*other, "first"));
+    CHECK(has(*creator, "first"));
+    // One shared volume, in both directions.
+    put(*creator, "second");
+    CHECK(has(*other, "second"));
+  }
+  SECTION("the first opener has stopped again") {
+    const BeforeInitLock hook([&] {
+      ran = true;
+      REQUIRE(other->start().has_value());
+      put(*other, "first");
+      other->stop();
+    });
+    REQUIRE(creator->start().has_value());
+    REQUIRE(ran);
+    CHECK(has(*creator, "first"));
+  }
+  CHECK(creator->stats().resets_gate_verified == 0);
+  CHECK(creator->stats().resets_under_degraded_gate == 0);
+}
+
+TEST_CASE(
+    "reset gate: a creator initializes a file another opener left "
+    "half initialized",
+    "[reset-gate-spawn][multiprocess][open]") {
+  TempCacheDir tmp;
+  const bool multi_process = GENERATE(true, false);
+  CAPTURE(multi_process);
+  CacheConfig config;
+  if (multi_process) {
+    config = mp_config();
+  }
+  auto creator = make_cache(config, tmp.path(), kVolSize);
+  const std::string file = creator->volume_files()[0].file_path;
+  bool ran = false;
+  // What a process that dies between sizing the file and publishing the
+  // header leaves behind.
+  const BeforeInitLock hook([&] {
+    ran = true;
+    std::filesystem::resize_file(file, kVolSize);
+  });
+  REQUIRE(creator->start().has_value());
+  REQUIRE(ran);
+  put(*creator, "key");
+  CHECK(has(*creator, "key"));
+  CHECK(read_major(file) == VolumeHeader::kFormatVersionMajor);
 }

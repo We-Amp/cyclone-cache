@@ -432,7 +432,8 @@ enum class InitLockKind : std::uint8_t { None, Ofd, Flock };
 // off the gauge would therefore make every routine `rm cyclone.dat` + reload
 // raise a false "we may have wiped a live peer".
 //   NotNeeded    no reset ran
-//   FreshInode   F1: we O_CREAT'd the inode; no peer possible, gate not needed
+//   FreshInode   F1: we O_CREAT'd the inode and it is still empty; no peer
+//                possible, gate not needed
 //   GateDegraded reset ran with the gate NOT in effect -- THE ALARM
 //   GateVerified reset ran with the exclusive lifetime lock proven held
 enum class ResetProvenance : std::uint8_t {
@@ -2688,6 +2689,9 @@ std::expected<void, CacheError> Volume::open() {
   // rebuilt.
 #ifdef CYCLONE_TEST_SEAMS
   s_opens_at_init_lock_for_test.fetch_add(1);
+  if (auto* const hook = s_before_init_lock_hook_for_test.exchange(nullptr)) {
+    hook();
+  }
 #endif
   const InitLockKind init_lock = acquire_init_lock(_fd);
   if (init_lock == InitLockKind::None) {
@@ -2717,6 +2721,16 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
     return make_unexpected(CacheError::IoError);
   }
 
+  // Creating the file and taking the init lock are two steps: between them
+  // another opener can have taken the lock and initialized the volume, and
+  // may be serving from it now.  Our file is still ours alone only while it
+  // is empty (every initializer sizes it before anything else, under the
+  // init lock).  Otherwise it is an existing file like any other: its header
+  // decides, and a reset goes through the live-peer gate.
+  if (st.st_size != 0) {
+    created_new = false;
+  }
+
   if (_config.size == 0) {
     _config.size = st.st_size;
   }
@@ -2735,7 +2749,7 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
   // Check volume header for version compatibility
   bool needs_reset = false;
   if (created_new) {
-    // We just created this file — it definitely needs initialization.
+    // We just created this file and nobody has initialized it since.
     needs_reset = true;
   } else {
     auto header_result = read_header();
@@ -2822,9 +2836,9 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
   bool holding_exclusive = false;
   ResetProvenance provenance = ResetProvenance::NotNeeded;
   if (needs_reset && created_new) {
-    // F1: a freshly O_CREAT'd inode cannot be shared with anyone -- the init
-    // lock we hold serialized us against every other opener, and O_EXCL means
-    // WE created this inode.  Skip the peer probe and the refuse logic
+    // F1: a freshly O_CREAT'd inode that is still empty cannot be in use by
+    // anyone -- a peer sizes the file under the init lock we now hold before
+    // it takes its lifetime lock.  Skip the peer probe and the refuse logic
     // entirely and just initialize the empty file below.  Without this
     // shortcut, `rm cyclone.dat` + reload would create a new inode, read no
     // header, and fall into the live-peer refuse path -- BRICKING the new
