@@ -754,7 +754,8 @@ to the same file. An open whose configured mode disagrees with the file goes
 through the same live-peer reset gate as a format change. While another
 process holds the volume the open is refused (`ResetRefusedLivePeer`), so a
 mixed-mode deployment fails fast instead of corrupting the other side's
-view. With no holder, the opener resets the file cold into its own mode.
+view. With no holder, an opener with a configured size resets the file cold
+into its own mode.
 
 This matters for upgrades. Volumes created by a build whose default was
 flush record `retain_chunks = 0`. During an overlapping upgrade, a new
@@ -764,6 +765,24 @@ cache cold. Either stop every old process before starting new ones, or run
 the new binary with `wrap_retention = false` (C API:
 `disable_wrap_retention = 1`) to keep the existing cache. See
 [api-reference.md](api-reference.md#wrap-retention).
+
+**The process mode must match too.** Whether multi-process mode is on is part
+of the file name for an open with a size, so the two modes use separate files.
+An open without a size takes the newest file of the format, whichever mode
+created it, and `VolumeHeader::mmap_directory` records that mode.
+
+**An open without a size never resets a valid volume.** It attaches to a file
+that another process owns and sized, so a mismatch means that its own settings
+are wrong. If the process mode, the eviction mode or the stripe layout is not
+the file's, `start()` fails with `InvalidConfiguration` and prints the reason
+on stderr, whether or not another process holds the file and whatever
+`auto_reset_on_incompatible` says. The owner finds its entries intact when it
+restarts. Only a file without a valid header, or of another format version, is
+still reset by such an open, through the live-peer gate.
+
+After an upgrade or a resize, such an opener can start before the owner and
+find only the old file. If it is refused then, start it again once the owner is
+running, as when the owner has not created the volume yet.
 
 The guarantee is bounded: holds longer than
 `CacheConfig::lease_wrap_ceiling` (default 60s) are not protected — a
@@ -788,6 +807,8 @@ switch (result.error()) {
         break;
     case CacheError::InvalidConfiguration:
         // Invalid multi-process configuration at start()
+        // (or: opened without a size, and the volume's modes or layout
+        // are not this cache's)
         break;
     default:
         // Standard cache errors

@@ -74,7 +74,10 @@ Adds a storage volume to the cache.
 **Parameters:**
 - `config`: Volume configuration, or
 - `path`: Path to cache file
-- `size`: Size in bytes (0 = use file size)
+- `size`: Size in bytes (0 = use file size). An open with size 0 never
+  creates a volume and never resets a valid one: `start()` fails with
+  `InvalidConfiguration` if the file's process mode, eviction mode or layout
+  is not this cache's
 
 **Returns:**
 - `void` on success
@@ -1009,7 +1012,9 @@ Rules:
   live-peer gate as a format change: refused with `ResetRefusedLivePeer`
   while another process holds the volume, `IncompatibleVersion` when
   `VolumeConfig::auto_reset_on_incompatible` is off, and a cold reset
-  otherwise.  **Every process sharing a cache must use the same setting.**
+  otherwise.  An open without a size is always refused, with
+  `InvalidConfiguration`.  **Every process sharing a cache must use the same
+  setting.**
 - Retention roughly doubles the number of directory entries that resolve.
   That is ample for KV blocks and for small objects in 32 MB stripes; on
   large-stripe, small-object volumes the 65 536-entry directory already

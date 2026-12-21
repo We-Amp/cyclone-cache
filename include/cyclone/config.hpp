@@ -858,6 +858,10 @@ struct CacheConfig {
 
 struct VolumeConfig {
   std::string path;
+  // 0 = attach to an existing volume and take the size from it.  Such an open
+  // never creates a volume and never resets a valid one: if the process mode,
+  // the eviction mode or the layout of the file is not this cache's, start()
+  // fails with InvalidConfiguration.
   size_t size = 0;
 
   // Which tier this volume serves.  kDefault volumes participate in the
@@ -907,6 +911,8 @@ struct VolumeConfig {
   // Version compatibility behavior
   // If true (default): automatically reset/purge cache on version mismatch
   // If false: return IncompatibleVersion error instead
+  // (An open with size 0 never resets a valid volume of this format; see
+  // size.)
   bool auto_reset_on_incompatible = true;
 
   // Unlink superseded alternates on write (default ON).  Re-recording an
@@ -937,7 +943,8 @@ struct VolumeConfig {
   // header, and an open whose mode disagrees with the file goes through the
   // same live-peer reset gate as a format change (refused while a peer holds
   // the file, a cold reset otherwise, IncompatibleVersion with
-  // auto_reset_on_incompatible off).  All processes sharing a cache must
+  // auto_reset_on_incompatible off).  An open without a size is refused with
+  // InvalidConfiguration instead.  All processes sharing a cache must
   // therefore use the same setting.  A volume created by an earlier build
   // whose default was flush records flush, so the first default open by this
   // build resets it cold.  Normally set from CacheConfig::wrap_retention.
