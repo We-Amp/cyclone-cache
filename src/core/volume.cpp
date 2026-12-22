@@ -330,7 +330,7 @@ constexpr std::array<std::byte, Volume::kTailFillPage> kZeroPage{};
 //
 //   * INIT lock (kInitLockByte): EXCLUSIVE, held only across open_locked() to
 //     serialize concurrent openers.  A non-creator waits (up to
-//     Volume::kInitLockWait) until the creator finished initializing (ftruncate
+//     its open wait limit) until the creator finished initializing (ftruncate
 //     -> reset() -> init_stripes()), or the creator died -- the kernel drops
 //     the lock on the LAST close of the OFD, so a creator crash cannot wedge
 //     future openers; the next opener then repairs the partial state under this
@@ -631,21 +631,26 @@ LockResult try_init_lock(int fd, InitLockKind& kind) {
 
 // Acquires the init lock, waiting for another opener until `deadline` at the
 // latest.  Conflict: still held by then.  Unsupported: it cannot be taken at
-// all.  Polls, because a blocking lock call cannot be given a limit; the pause
-// between two attempts grows to 5 ms, so that a short wait stays short and a
-// long one costs nothing.
+// all.  Polls, because a blocking lock call cannot be given a limit.  The pause
+// between two attempts grows, to half a millisecond at first, so that many
+// processes that start together get through quickly, and after a while to 5 ms,
+// so that a long wait costs nothing.
 LockResult acquire_init_lock(int fd, InitLockKind& kind,
                              std::chrono::steady_clock::time_point deadline) {
+  constexpr std::chrono::microseconds kLongestPauseAtFirst{500};
   constexpr std::chrono::microseconds kLongestPause{5000};
-  std::chrono::microseconds pause{100};
+  constexpr std::chrono::milliseconds kAtFirst{500};
+  std::chrono::microseconds pause{50};
+  const auto began = std::chrono::steady_clock::now();
   for (;;) {
     const LockResult r = try_init_lock(fd, kind);
-    if (r != LockResult::Conflict ||
-        std::chrono::steady_clock::now() >= deadline) {
+    const auto now = std::chrono::steady_clock::now();
+    if (r != LockResult::Conflict || now >= deadline) {
       return r;
     }
     std::this_thread::sleep_for(pause);
-    pause = std::min(pause * 2, kLongestPause);
+    pause = std::min(pause * 2, now - began < kAtFirst ? kLongestPauseAtFirst
+                                                       : kLongestPause);
   }
 }
 
@@ -2426,6 +2431,8 @@ std::vector<ReclaimedFile> reclaim_directory(
     const fs::path work_path(dir_handle.path);
     const bool local = reclaim_directory_is_local(dir_handle.path);
     const uint32_t self = 0;  // users are compared by SID, on the handle
+    // The path itself first: a lookup can give another answer than when the
+    // directory was opened.
     const auto in_dir = [&](const fs::path& parent) {
       if (same_path(parent, dir_path)) {
         return true;
@@ -2447,6 +2454,8 @@ std::vector<ReclaimedFile> reclaim_directory(
     }
     const bool local = reclaim_directory_is_local(dir_fd.fd);
     const uint32_t self = ::geteuid();
+    // The path itself first: a lookup can give another answer than when the
+    // directory was opened.
     const auto in_dir = [&](const fs::path& parent) {
       if (same_path(parent, dir_path)) {
         return true;
@@ -2781,14 +2790,98 @@ std::expected<void, CacheError> check_volume_file(int fd,
 }  // namespace
 #endif
 
-std::chrono::steady_clock::time_point Volume::next_init_lock_deadline() {
-  std::chrono::milliseconds limit = kInitLockWait;
-#ifdef CYCLONE_TEST_SEAMS
-  if (const int ms = s_init_lock_wait_ms_for_test.load(); ms != 0) {
-    limit = std::chrono::milliseconds(ms);
+uint64_t directory_bytes(size_t volume_size, size_t explicit_stripe_size,
+                         bool mmap_directory, Tier tier) {
+  const StripeGeometry geom =
+      compute_stripe_geometry(volume_size, explicit_stripe_size, tier);
+  return uint64_t{geom.num_stripes} *
+         (mmap_directory ? MmapDirectory::required_size(geom.directory_buckets)
+                         : geom.directory_buckets * DirEntry::kSize);
+}
+
+namespace {
+
+// The header at the start of the plain file at `path`, and the file's length.
+// Takes no lock and waits for nothing.
+std::optional<VolumeHeader> peek_header(const std::string& path,
+                                        uint64_t& length) {
+  std::byte buf[VolumeHeader::kSize];
+  bool got = false;
+#ifdef _WIN32
+  HANDLE h =
+      create_file_utf8(path, GENERIC_READ,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT);
+  if (h == INVALID_HANDLE_VALUE) {
+    return std::nullopt;
   }
+  LARGE_INTEGER size{};
+  DWORD n = 0;
+  got = GetFileSizeEx(h, &size) != 0 &&
+        ReadFile(h, buf, static_cast<DWORD>(sizeof(buf)), &n, nullptr) != 0 &&
+        n == sizeof(buf);
+  CloseHandle(h);
+  length = static_cast<uint64_t>(size.QuadPart);
+#else
+  const int fd = ::open(
+      path.c_str(), O_RDONLY | CYCLONE_NOINHERIT | CYCLONE_VOLUME_OPEN_GUARD);
+  if (fd < 0) {
+    return std::nullopt;
+  }
+  struct stat st{};
+  got = ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+        ::pread(fd, buf, sizeof(buf), 0) == static_cast<ssize_t>(sizeof(buf));
+  CYCLONE_CLOSE(fd);
+  length = static_cast<uint64_t>(st.st_size);
 #endif
-  return std::chrono::steady_clock::now() + limit;
+  if (!got) {
+    return std::nullopt;
+  }
+  return VolumeHeader::deserialize(buf);
+}
+
+}  // namespace
+
+uint64_t Volume::initialization_bytes() const {
+  if (_config.size != 0) {
+    if (!stripe_geometry_fits(_config.size, _config.stripe_size,
+                              _mp_config.enabled, _config.tier)) {
+      return 0;  // open() refuses it
+    }
+    uint64_t bytes = directory_bytes(_config.size, _config.stripe_size,
+                                     _mp_config.enabled, _config.tier);
+#ifdef _WIN32
+    // _chsize_s extends a file by writing zeros to its new end.
+    std::error_code ec;
+    const uint64_t length =
+        std::filesystem::file_size(utf8_to_path(_config.path), ec);
+    bytes += ec ? _config.size
+                : _config.size - std::min<uint64_t>(length, _config.size);
+#endif
+    return bytes;
+  }
+  uint64_t length = 0;
+  const auto header = peek_header(_config.path, length);
+  if (!header || !header->is_compatible() || header->volume_size > length ||
+      !stripe_geometry_fits(static_cast<size_t>(header->volume_size),
+                            _config.stripe_size, _mp_config.enabled,
+                            _config.tier) ||
+      layout_fingerprint(
+          compute_stripe_geometry(static_cast<size_t>(header->volume_size),
+                                  _config.stripe_size, _config.tier),
+          _mp_config.enabled) != header->layout_fingerprint) {
+    return 0;
+  }
+  // The header is written last, so the file has its full length by now.
+  return directory_bytes(static_cast<size_t>(header->volume_size),
+                         _config.stripe_size, _mp_config.enabled, _config.tier);
+}
+
+std::chrono::milliseconds Volume::automatic_open_wait(
+    uint64_t initialization_bytes) {
+  return kInitWaitBase +
+         std::chrono::milliseconds(initialization_bytes /
+                                   (kInitBytesPerSecond / 1000));
 }
 
 std::expected<void, CacheError> Volume::open() {
@@ -2902,7 +2995,7 @@ std::expected<void, CacheError> Volume::open() {
   // file.  Hold an exclusive lock across the whole validate + initialize
   // sequence: the creator initializes under the lock, non-creators wait
   // until it is done and then observe a fully initialized volume.  The wait
-  // is bounded (kInitLockWait); an opener that runs into the bound fails.
+  // is bounded (set_open_wait); an opener that runs into the bound fails.
   //
   // Crash safety: the kernel releases the lock when its holder exits or
   // crashes, so a creator dying mid-init cannot wedge future openers.  The
@@ -2918,17 +3011,25 @@ std::expected<void, CacheError> Volume::open() {
     hook();
   }
 #endif
+  OpenWait wait{};
+  if (_open_wait) {
+    wait = *_open_wait;
+  } else {
+    wait.limit = automatic_open_wait(initialization_bytes());
+    wait.deadline = std::chrono::steady_clock::now() + wait.limit;
+  }
   InitLockKind init_lock = InitLockKind::None;
-  const LockResult locked = acquire_init_lock(
-      _fd, init_lock, _init_lock_deadline.value_or(next_init_lock_deadline()));
+  const LockResult locked = acquire_init_lock(_fd, init_lock, wait.deadline);
   if (locked != LockResult::Acquired) {
     close();
     if (locked == LockResult::Conflict) {
       // Never go ahead without the lock: its holder may be writing the layout.
       std::fprintf(stderr,
                    "cyclone: not using volume %s: gave up waiting for another "
-                   "process that is opening it\n",
-                   _config.path.c_str());
+                   "process that is opening it; the limit for all volumes "
+                   "together is %.1f s (CacheConfig::open_wait_limit)\n",
+                   _config.path.c_str(),
+                   static_cast<double>(wait.limit.count()) / 1000.0);
       return make_unexpected(CacheError::Timeout);
     }
     return make_unexpected(CacheError::IoError);
@@ -2944,6 +3045,63 @@ std::expected<void, CacheError> Volume::open() {
     _config.size = configured_size;
   }
   return result;
+}
+
+namespace {
+
+constexpr const char* kOtherLayout =
+    "its layout is not the one this cache derives; use the stripe_size and the "
+    "library version of the process that created it";
+
+std::expected<void, CacheError> refuse_unsized(const std::string& path,
+                                               const char* reason) {
+  std::fprintf(stderr,
+               "cyclone: not using volume %s, opened without a size: %s\n",
+               path.c_str(), reason);
+  return make_unexpected(CacheError::InvalidConfiguration);
+}
+
+}  // namespace
+
+// An unsized opener never resets a valid volume of this format, whether or not
+// a peer is live.  It did not choose the file (the resolver did), so a
+// mismatch means its settings are wrong, not the volume: a reset would empty
+// the cache of an owner that is only restarting, and keep that owner out while
+// this opener runs.  Nor does it attach with another layout than the volume's,
+// in either process mode: it would place its entries and directories over the
+// owner's.  So its layout has to be the recorded one, and a volume that
+// records none is refused.
+std::expected<void, CacheError> Volume::check_unsized_open(
+    const VolumeHeader& header) const {
+  if ((header.mmap_directory != 0) != _mp_config.enabled) {
+    return refuse_unsized(
+        _config.path, header.mmap_directory != 0
+                          ? "it is a multi-process volume and this cache is "
+                            "configured for a single process"
+                          : "it is a single-process volume and this cache is "
+                            "configured for multiple processes");
+  }
+  if ((header.retain_chunks != 0) != _config.wrap_retention) {
+    return refuse_unsized(
+        _config.path, header.retain_chunks != 0
+                          ? "it was created with wrap_retention on and this "
+                            "cache has it off"
+                          : "it was created with wrap_retention off and this "
+                            "cache has it on");
+  }
+  if (header.layout_fingerprint == 0) {
+    return refuse_unsized(_config.path, "it does not record its layout");
+  }
+  const StripeGeometry mine =
+      compute_stripe_geometry(static_cast<size_t>(header.volume_size),
+                              _config.stripe_size, _config.tier);
+  if (header.layout_fingerprint !=
+          layout_fingerprint(mine, _mp_config.enabled) ||
+      header.stripe_count != mine.num_stripes ||
+      header.directory_buckets != mine.directory_buckets) {
+    return refuse_unsized(_config.path, kOtherLayout);
+  }
+  return {};
 }
 
 // Body of open() that runs under the exclusive init lock: size
@@ -2973,13 +3131,21 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
     // A file without a valid header, or shorter than it says, is not a volume
     // to attach to, and an opener without a size has no layout to give it.
     const auto header = read_header();
-    if (!header || header->volume_size > static_cast<uint64_t>(st.st_size)) {
+    if (!header || header->volume_size <= VolumeHeader::kSize ||
+        header->volume_size > static_cast<uint64_t>(st.st_size)) {
       std::fprintf(stderr,
                    "cyclone: not using volume %s, opened without a size: it "
                    "has no valid volume header, or is shorter than its header "
                    "says\n",
                    _config.path.c_str());
       return make_unexpected(CacheError::Corrupted);
+    }
+    // Before anything is sized from the header: nothing is allocated, mapped
+    // or read for a volume this opener does not match.
+    if (header->is_compatible()) {
+      if (auto checked = check_unsized_open(*header); !checked) {
+        return checked;
+      }
     }
     _config.size = static_cast<size_t>(header->volume_size);
   }
@@ -3080,45 +3246,12 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
       // takes the newest file of either mode and can get here.
       const bool process_mode_mismatch =
           (header.mmap_directory != 0) != _mp_config.enabled;
-      // An unsized opener never resets a valid volume of this format, whether
-      // or not a peer is live.  It did not choose the file (the resolver
-      // did), so a mismatch means its settings are wrong, not the volume: a
-      // reset would empty the cache of an owner that is only restarting, and
-      // keep that owner out while this opener runs.  Nor does it attach with
-      // another layout than the volume's, in either process mode: it would
-      // place its entries and directories over the owner's.  So its layout
-      // has to be the recorded one, and a volume that records none is refused.
-      if (unsized && header.is_compatible()) {
-        const char* wrong = nullptr;
-        if (process_mode_mismatch) {
-          wrong = header.mmap_directory != 0
-                      ? "it is a multi-process volume and this cache is "
-                        "configured for a single process"
-                      : "it is a single-process volume and this cache is "
-                        "configured for multiple processes";
-        } else if ((header.retain_chunks != 0) != _config.wrap_retention) {
-          wrong = header.retain_chunks != 0
-                      ? "it was created with wrap_retention on and this cache "
-                        "has it off"
-                      : "it was created with wrap_retention off and this "
-                        "cache has it on";
-        } else if (header.layout_fingerprint == 0) {
-          wrong = "it does not record its layout";
-        } else if (header.layout_fingerprint != derived_layout ||
-                   geometry_mismatch || directory_version_mismatch ||
-                   mode_mismatch) {
-          wrong =
-              "its layout is not the one this cache derives; use the "
-              "stripe_size and the library version of the process that "
-              "created it";
-        }
-        if (wrong != nullptr) {
-          std::fprintf(stderr,
-                       "cyclone: not using volume %s, opened without a size: "
-                       "%s\n",
-                       _config.path.c_str(), wrong);
-          return make_unexpected(CacheError::InvalidConfiguration);
-        }
+      // An unsized opener never resets a valid volume of this format (see
+      // check_unsized_open, which has compared the rest by now).
+      if (unsized && header.is_compatible() &&
+          (geometry_mismatch || directory_version_mismatch || mode_mismatch ||
+           process_mode_mismatch)) {
+        return refuse_unsized(_config.path, kOtherLayout);
       }
       if (!header.is_compatible() || geometry_mismatch ||
           directory_version_mismatch || mode_mismatch ||

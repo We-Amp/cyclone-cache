@@ -598,6 +598,7 @@ struct CacheConfig {
   std::chrono::milliseconds read_lease_duration{5000};       // 0 disables leases
   std::chrono::milliseconds lease_wrap_ceiling{60000};
   ReclaimPolicy reclaim_policy = ReclaimPolicy::kOff;  // kSuperseded: start() removes files of other formats
+  std::chrono::milliseconds open_wait_limit{0};  // start(): longest wait for other openers; 0 = automatic
   bool         wrap_retention = true;             // keep the previous lap readable; false = flush (persisted per volume)
   MultiProcessConfig multi_process_config;        // enabled, process_index, total_processes
   OptimizationConfig optimization_config;         // background alternate generation; opt-in, embedder-driven

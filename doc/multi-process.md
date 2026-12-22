@@ -796,11 +796,33 @@ After an upgrade or a resize, such an opener can start before the owner and
 find only the old file. If it is refused then, start it again once the owner is
 running, as when the owner has not created the volume yet.
 
-**An open waits a limited time for other openers.** Processes open a volume one
-after the other, and the first one initializes it. A process waits up to two
-minutes per volume for the others, far longer than initializing a very large
-volume takes. After that `start()` fails with `Timeout` and prints the reason
-on stderr; it never uses the volume without its turn. Starting again is safe.
+**A start waits a limited time for other openers.** Processes open a volume one
+after the other, and the first one initializes it. After the limit `start()`
+fails with `Timeout` and prints the limit and the reason on stderr; it never
+uses a volume without its turn. The limit is one for the whole `start()`, all
+volumes together. Set it with `CacheConfig::open_wait_limit` (C++ only; C callers
+get the default); the default, 0,
+is automatic: 30 seconds plus the time to write, at 25 MB/s, what
+initialization writes. That is the directories of all volumes, and on Windows
+also the part of the file that is not there yet, because the C runtime fills it
+with zeros. An open without a size takes the volume from the header of the
+existing file, and has 30 seconds when that is not a volume it matches.
+
+| Total size | Stripes | Default limit | On Windows, for a new file |
+|---|---|---|---|
+| 128 MiB | automatic / 128 MiB | 30.1 s / 30.0 s | 35 s |
+| 1 GiB | automatic / 128 MiB | 30.5 s / 30.2 s | 73 s |
+| 10 GiB | automatic / 128 MiB | 31.2 s / 32.3 s | 8 min |
+| 100 GiB | automatic / 128 MiB | 41.5 s / 53.0 s | 72 min |
+| 1 TiB | automatic / 128 MiB | 148 s / 266 s | 12 h |
+
+These are for multi-process mode; a single-process cache writes about a quarter
+of the directory bytes.
+
+Raise it when a new cache of this size takes longer to initialize on your disk
+and several processes start together. Lower it when a start must not take long,
+for example under a service manager with its own time limit. After a `Timeout`
+it is worth starting again: by then the other process may be done.
 
 The guarantee is bounded: holds longer than
 `CacheConfig::lease_wrap_ceiling` (default 60s) are not protected — a

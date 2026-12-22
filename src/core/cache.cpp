@@ -502,15 +502,14 @@ std::optional<SmallTierSizes> compute_small_tier_sizes(
 // open without the lifetime lock when the lock call keeps failing with an
 // error that proves nothing: a cache without it is better than no cache.
 //
-// All attempts at one volume share one deadline for the wait on other openers
-// (Volume::kInitLockWait), and running into it is not retried.  So other
-// processes can delay the start by at most that and the five pauses, per
-// volume.
+// The wait for other openers ends at the deadline of the whole start
+// (CacheConfig::open_wait_limit), and running into it is not retried.  So other
+// processes can delay a start by at most that, plus the five pauses here for
+// each volume.
 constexpr int kOpenRetries = 5;
 constexpr std::chrono::milliseconds kOpenRetryDelay{20};
 
 std::expected<void, CacheError> open_with_retries(Volume &volume) {
-  volume.set_init_lock_deadline(Volume::next_init_lock_deadline());
   for (int left = kOpenRetries;; --left) {
     volume.set_unlocked_open_on_ambiguous_lock(left == 0);
     auto result = volume.open();
@@ -752,7 +751,23 @@ std::expected<void, CacheError> Cache::start() {
     return make_unexpected(CacheError::InvalidConfiguration);
   }
 
+  // One limit for all volumes together.
+  std::chrono::milliseconds open_wait = _impl->config.open_wait_limit;
+  if (open_wait <= std::chrono::milliseconds::zero()) {
+    uint64_t bytes = 0;
+    for (const auto &volume : _impl->volumes) {
+      bytes += volume->initialization_bytes();
+    }
+    open_wait = Volume::automatic_open_wait(bytes);
+  }
+  // A limit beyond the clock's range must not wrap around.
+  constexpr std::chrono::hours kNoLimit{24 * 365};
+  const auto open_deadline =
+      std::chrono::steady_clock::now() +
+      std::min<std::chrono::milliseconds>(open_wait, kNoLimit);
+
   for (auto &volume : _impl->volumes) {
+    volume->set_open_wait(open_deadline, open_wait);
     auto result = open_with_retries(*volume);
     if (!result) {
       for (auto &v : _impl->volumes) {

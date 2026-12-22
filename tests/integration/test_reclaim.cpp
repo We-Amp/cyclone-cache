@@ -28,6 +28,7 @@
 #include <utility>
 #include <vector>
 
+#include "core/mmap_directory.hpp"
 #include "core/volume.hpp"
 #include "cyclone/cache.hpp"
 #include "cyclone/cyclone_c.h"
@@ -103,10 +104,12 @@ bool exists(const std::string& path) {
   return fs::exists(fs::symlink_status(utf8_to_path(path)));
 }
 
-std::unique_ptr<Cache> make_cache(const std::string& path,
-                                  ReclaimPolicy policy = ReclaimPolicy::kOff,
-                                  size_t size = kLiveSize) {
+std::unique_ptr<Cache> make_cache(
+    const std::string& path, ReclaimPolicy policy = ReclaimPolicy::kOff,
+    size_t size = kLiveSize,
+    std::chrono::milliseconds open_wait = std::chrono::milliseconds{0}) {
   CacheConfig config;
+  config.set_open_wait_limit(open_wait);
   config.set_ram_cache_size(0);
   config.set_reclaim_policy(policy);
   auto cache = Cache::create(config);
@@ -1202,14 +1205,15 @@ TEST_CASE("start() never retries a reset refused for a live peer",
 
 TEST_CASE("start() waits a limited time for another opener",
           "[reclaim][retry]") {
-  const SeamReset reset;
   TempCacheDir dir;
   started_cache(dir.path())->stop();
-  auto cache = make_cache(dir.path());
+  const auto with_limit = [&](std::chrono::milliseconds limit) {
+    return make_cache(dir.path(), ReclaimPolicy::kOff, kLiveSize, limit);
+  };
   const int before = opens_so_far();
 
   SECTION("a lasting one fails the start, once, without going ahead") {
-    Volume::s_init_lock_wait_ms_for_test.store(150);
+    auto cache = with_limit(150ms);
     const HeldLock opening(live_name(dir.path()), kInitByte, F_WRLCK);
     REQUIRE(opening.held());
     const auto began = std::chrono::steady_clock::now();
@@ -1220,7 +1224,7 @@ TEST_CASE("start() waits a limited time for another opener",
     CHECK(opens_so_far() - before == 1);  // not one of the retried failures
   }
   SECTION("after a refused start, the next one succeeds") {
-    Volume::s_init_lock_wait_ms_for_test.store(20);
+    auto cache = with_limit(20ms);
     {
       const HeldLock opening(live_name(dir.path()), kInitByte, F_WRLCK);
       REQUIRE(opening.held());
@@ -1229,6 +1233,8 @@ TEST_CASE("start() waits a limited time for another opener",
     CHECK(cache->start().has_value());
   }
   SECTION("a passing one is waited for") {
+    // Without a limit, and with one the clock cannot add up.
+    auto cache = with_limit(GENERATE(0ms, std::chrono::milliseconds::max()));
     std::atomic<bool> ok{false};
     std::thread starter;
     {
@@ -1244,7 +1250,7 @@ TEST_CASE("start() waits a limited time for another opener",
   }
   SECTION("the retries share the limit") {
     // Every attempt waits 100 ms and then fails for a reason that is retried.
-    Volume::s_init_lock_wait_ms_for_test.store(250);
+    auto cache = with_limit(250ms);
     const std::string file = live_name(dir.path());
     const HeldLock probing(file, kLifetimeByte, F_WRLCK);
     REQUIRE(probing.held());
@@ -1272,6 +1278,81 @@ TEST_CASE("start() waits a limited time for another opener",
     CHECK(refused.error() == CacheError::Timeout);
     CHECK(opens_so_far() - before < 6);
   }
+}
+
+TEST_CASE("All volumes of a start share one limit", "[reclaim][retry]") {
+  TempCacheDir dir;
+  const std::string first = dir.path("first.dat");
+  const std::string second = dir.path("second.dat");
+  started_cache(first)->stop();
+  started_cache(second)->stop();
+  CacheConfig config;
+  config.set_ram_cache_size(0);
+  config.set_open_wait_limit(2000ms);
+  auto cache = Cache::create(config);
+  REQUIRE(cache.has_value());
+  REQUIRE((*cache)->add_volume(first, kLiveSize).has_value());
+  REQUIRE((*cache)->add_volume(second, kLiveSize).has_value());
+
+  // The first volume takes most of the limit, the second one all of it.
+  HeldLock passing(live_name(first), kInitByte, F_WRLCK);
+  const HeldLock lasting(live_name(second), kInitByte, F_WRLCK);
+  REQUIRE(passing.held());
+  REQUIRE(lasting.held());
+  std::expected<void, CacheError> started;
+  const auto began = std::chrono::steady_clock::now();
+  std::thread starter([&] { started = (*cache)->start(); });
+  std::this_thread::sleep_for(1500ms);
+  passing.release();
+  starter.join();
+  const auto took = std::chrono::steady_clock::now() - began;
+  REQUIRE_FALSE(started.has_value());
+  CHECK(started.error() == CacheError::Timeout);
+  CHECK(took >= 2000ms);
+  CHECK(took < 3400ms);  // with a limit for each it is at least 3500 ms
+}
+
+TEST_CASE("The automatic limit follows what initialization writes",
+          "[reclaim][retry][unit]") {
+  using std::chrono::milliseconds;
+  CHECK(Volume::automatic_open_wait(0) == 30s);
+  CHECK(Volume::automatic_open_wait(25'000'000) == 31s);
+  CHECK(Volume::automatic_open_wait(uint64_t{25'000'000} * 3600) == 3630s);
+
+  constexpr size_t kGiB = size_t{1024} * kMB;
+  MultiProcessConfig shared;
+  shared.set_enabled(true).set_process_index(0).set_total_processes(1);
+  TempCacheDir dir;
+  const auto bytes = [&](const std::string& path, size_t size,
+                         size_t stripe_size) {
+    VolumeConfig config;
+    config.path = path;
+    config.size = size;
+    config.stripe_size = stripe_size;
+    return Volume(config, shared).initialization_bytes();
+  };
+  const std::string path = dir.path("volume.dat");
+  // 16 and 80 stripes with the smallest directory (16,384 buckets).
+  const uint64_t smallest = MmapDirectory::required_size(16384);
+  CHECK(bytes(path, kGiB, 0) == 16 * smallest);
+  CHECK(bytes(path, 10 * kGiB + kMB, 128 * kMB) == 80 * smallest);
+
+  // Without a size: from the header of the volume there, if it matches.
+  CHECK(bytes(path, 0, 0) == 0);
+  write_text_file(path, std::string(4096, 'x'));
+  CHECK(bytes(path, 0, 0) == 0);
+  REQUIRE(::unlink(path.c_str()) == 0);
+  {
+    VolumeConfig config;
+    config.path = path;
+    config.size = 2100 * kMB;
+    config.stripe_size = 128 * kMB;
+    REQUIRE(Volume(config, shared).open().has_value());
+  }
+  CHECK(bytes(path, 0, 128 * kMB) == 16 * smallest);
+  CHECK(bytes(path, 0, 0) == 0);  // refused by the open: another layout
+  fs::resize_file(path, 64 * kMB);
+  CHECK(bytes(path, 0, 128 * kMB) == 0);  // shorter than its header says
 }
 
 TEST_CASE("start() on a lifetime lock call that fails", "[reclaim][retry]") {

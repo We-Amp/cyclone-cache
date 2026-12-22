@@ -332,6 +332,11 @@ struct ReclaimLiveVolume {
   FileIdentity identity{};            // of the open file
 };
 
+// The bytes reset() writes to initialize a volume of this shape: the directory
+// of every stripe.  The volume has to pass stripe_geometry_fits().
+uint64_t directory_bytes(size_t volume_size, size_t explicit_stripe_size,
+                         bool mmap_directory, Tier tier);
+
 // The body of reclaim_cache_files() (cyclone/reclaim.hpp) for one directory,
 // over plain data so it holds no Cache lock while it works.  `live` is every
 // volume of the live set (in any directory: the keep-set is global), empty
@@ -1727,23 +1732,29 @@ class Volume : public std::enable_shared_from_this<Volume> {
 
   // How long an open waits at most for other processes that are opening the
   // same volume (the init lock).  They hold it while they check the volume,
-  // which takes about a millisecond, or initialize it: zero every directory
-  // and sync the file.  With automatic stripes that is at most about 3 GB
-  // (volumes of 1 TiB and up): about a second on an SSD, and within this limit
-  // at 25 MB/s.  After it, open() fails with CacheError::Timeout.
-  static constexpr std::chrono::seconds kInitLockWait{120};
-  // The point in time kInitLockWait from now.
-  [[nodiscard]] static std::chrono::steady_clock::time_point
-  next_init_lock_deadline();
-  // Waits until `deadline` instead of kInitLockWait from each open().
-  // Cache::start() gives all its attempts at one volume the same deadline.
-  void set_init_lock_deadline(std::chrono::steady_clock::time_point deadline) {
-    _init_lock_deadline = deadline;
+  // which takes about a millisecond, or initialize it, which takes as long as
+  // the disk needs for what initialization_bytes() counts.  The automatic
+  // limit allows for that at a deliberately slow rate, plus a fixed part.
+  // After it, open() fails with CacheError::Timeout.
+  static constexpr std::chrono::seconds kInitWaitBase{30};
+  static constexpr uint64_t kInitBytesPerSecond = 25'000'000;
+  [[nodiscard]] static std::chrono::milliseconds automatic_open_wait(
+      uint64_t initialization_bytes);
+  // What a process that initializes this volume has to write: every stripe's
+  // directory and, where extending a file writes it out (Windows), the part
+  // of the file that is not there yet.  Without a configured size it follows
+  // from the header of the existing file, when that is one this volume would
+  // attach to; otherwise 0.
+  [[nodiscard]] uint64_t initialization_bytes() const;
+  // Waits until `deadline` instead of a limit of each open()'s own.
+  // Cache::start() gives all its volumes the same one.  `limit` is the time
+  // it stands for, for the message.
+  void set_open_wait(std::chrono::steady_clock::time_point deadline,
+                     std::chrono::milliseconds limit) {
+    _open_wait = OpenWait{deadline, limit};
   }
 
 #ifdef CYCLONE_TEST_SEAMS
-  // Nonzero: replaces kInitLockWait.
-  static inline std::atomic<int> s_init_lock_wait_ms_for_test{0};
   // TEST-SEAM BUILDS ONLY.  While s_shared_lock_failures_for_test is
   // nonzero, each shared lifetime-lock acquire fails with errno
   // s_shared_lock_errno_for_test (POSIX) and decrements it.
@@ -2008,8 +2019,12 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // gate exclusively).
   OpenRetry _last_open_retry = OpenRetry::kNone;
   bool _unlocked_open_on_ambiguous_lock = false;
-  // See set_init_lock_deadline().
-  std::optional<std::chrono::steady_clock::time_point> _init_lock_deadline;
+  // See set_open_wait().
+  struct OpenWait {
+    std::chrono::steady_clock::time_point deadline;
+    std::chrono::milliseconds limit;
+  };
+  std::optional<OpenWait> _open_wait;
   bool _lock_degraded_open = false;
   // See VolumeStats::whole_file_map_failed.  A GAUGE: cleared on every open().
   std::atomic<bool> _whole_file_map_failed{false};
@@ -2809,6 +2824,12 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // True iff some stripe's on-disk mmap directory carries our magic but a
   // different MmapDirectory::kVersion (pread through _fd; no mapping).
   [[nodiscard]] bool has_foreign_directory_version() const;
+
+  // For an open without a size: whether this volume has the process mode, the
+  // eviction mode and exactly the layout that `header`, a compatible one,
+  // records.  Pure arithmetic; prints the reason of a refusal.
+  [[nodiscard]] std::expected<void, CacheError> check_unsized_open(
+      const VolumeHeader &header) const;
 
   // Crash recovery for a writer that died INSIDE the wrap-intent window: its
   // wrap_intent flag stays set (every read of the stripe misses until the

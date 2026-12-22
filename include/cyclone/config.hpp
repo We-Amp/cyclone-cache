@@ -593,6 +593,20 @@ struct CacheConfig {
   // name in the same directory loses its files while it is not running.
   ReclaimPolicy reclaim_policy = ReclaimPolicy::kOff;
 
+  // How long start() waits at most, for all volumes together, for other
+  // processes that are opening them; then it fails with CacheError::Timeout.
+  // Processes open a volume one after the other, and the first one
+  // initializes it, so the others need this long only when they start together
+  // on a new cache.
+  //
+  // 0 (default) = automatic: 30 seconds, plus the time to write what
+  // initialization writes at 25 MB/s.  That is the directories of all volumes,
+  // and on Windows also the whole file, whose new part is filled with zeros.
+  // Raise it for a disk slower than that; lower it when a start must not take
+  // long, for example under a service manager with its own time limit.  A
+  // Timeout is worth another start(): by then the other process may be done.
+  std::chrono::milliseconds open_wait_limit{0};
+
   // Unlink superseded alternates on write (default ON); propagated to every
   // volume added to this cache.  See VolumeConfig::unlink_superseded_alternates
   // for the full semantics -- it is a kill switch for the in-place chain
@@ -825,6 +839,10 @@ struct CacheConfig {
   }
   CacheConfig &set_reclaim_policy(ReclaimPolicy policy) {
     reclaim_policy = policy;
+    return *this;
+  }
+  CacheConfig &set_open_wait_limit(std::chrono::milliseconds limit) {
+    open_wait_limit = limit;
     return *this;
   }
   CacheConfig &set_wrap_retention(bool enable) {

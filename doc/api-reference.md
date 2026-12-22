@@ -91,8 +91,8 @@ std::expected<void, CacheError> start();
 
 Starts the cache, initializing all volumes and enabling operations.
 
-Fails with `CacheError::Timeout` when other processes keep a volume from being
-opened for two minutes, and with `CacheError::Corrupted` when a volume added
+Fails with `CacheError::Timeout` when other processes keep its volumes from being
+opened for longer than `CacheConfig::open_wait_limit`, and with `CacheError::Corrupted` when a volume added
 with size 0 has no valid header. See [multi-process.md](multi-process.md).
 
 ```cpp
@@ -728,6 +728,11 @@ struct CacheConfig {
     // Old cache files start() removes (default: kOff = none).
     // See "Removing Old Cache Files" below.
     ReclaimPolicy reclaim_policy = ReclaimPolicy::kOff;
+
+    // How long start() waits at most for other processes that are opening the
+    // same volumes, for all volumes together.  0 = automatic: 30 s plus the
+    // time to initialize them at 25 MB/s.  See multi-process.md.
+    std::chrono::milliseconds open_wait_limit{0};
 
     // Eviction mode (default: true = retention; false = flush).  Persisted
     // per volume at creation.  See "Wrap Retention" below.

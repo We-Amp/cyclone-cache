@@ -34,9 +34,9 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (`wrap_retention`) or stripe layout is not the opener's, an open without a
   size now leaves the volume as it is, whether or not another process holds
   it: `start()` fails with `InvalidConfiguration` (C API:
-  `CYCLONE_INVALID_ARGUMENT`) and prints the reason. Before, an eviction-mode or layout mismatch reset the file when no
-  other process held it, and was refused with `ResetRefusedLivePeer`
-  otherwise. An open with a size now checks the recorded process mode too: on
+  `CYCLONE_INVALID_ARGUMENT`) and prints the reason. Before, an eviction-mode
+  or layout mismatch reset the file when no other process held it, and was
+  refused with `ResetRefusedLivePeer` otherwise. An open with a size now checks the recorded process mode too: on
   a mismatch it is refused with `ResetRefusedLivePeer` while another process
   holds the file, and resets the file otherwise.
 - **A process that opened a cache without a size could overwrite part of the
@@ -738,12 +738,18 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   once.
 - An open without a size takes the size from the volume's header instead of
   the length of the file, so its memory use follows the volume that was
-  created. A file without a valid header, or shorter than its header says, is
-  refused with `Corrupted` and left as it is; it used to be reset.
-- `Cache::start()` waits at most two minutes per volume for other processes
-  that are opening the same volume. It used to wait without a limit. After
-  that it fails with `Timeout` and prints the reason; the volume is not
-  touched.
+  created. **A file made in advance (for example with `truncate` or
+  `fallocate`) and opened with size 0 is no longer initialized:** `start()`
+  refuses it with `Corrupted` and leaves it as it is. Give the size instead,
+  and the cache creates its file itself. The same holds for any file without a
+  valid header, or shorter than its header says.
+- `Cache::start()` no longer waits without a limit for other processes that
+  are opening the same volumes. After the limit it fails with `Timeout` and
+  prints the reason; the volume is not touched, and another `start()` can
+  succeed. The limit covers all volumes together. By default it is 30 seconds
+  plus the time to write what initialization writes at 25 MB/s (30.5 s for a
+  1 GiB cache); `CacheConfig::open_wait_limit` sets another one. C callers
+  get the default.
 - **Cache file format 10: every cache starts empty once after the
   upgrade.** Each stripe's directory is now sized from the stripe instead of
   being fixed at 16,384 buckets (65,536 entries): one bucket of four entries

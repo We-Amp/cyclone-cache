@@ -778,6 +778,45 @@ TEST_CASE("reset gate: an unsized opener has the owner's layout or is refused",
   }
 }
 
+TEST_CASE(
+    "reset gate: a header that claims another size is refused before anything "
+    "is sized from it",
+    "[reset-gate-spawn][multiprocess][open]") {
+  const bool multi_process = GENERATE(true, false);
+  const size_t stripe_size = GENERATE(size_t{0}, size_t{128} * 1024 * 1024);
+  CAPTURE(multi_process, stripe_size);
+  constexpr uint64_t kClaimed = uint64_t{1} << 40;
+  TempCacheDir tmp;
+  VolumeConfig volume;
+  volume.path = tmp.path();
+  volume.size = size_t{300} * 1024 * 1024;
+  volume.stripe_size = stripe_size;
+  std::string file;
+  {
+    auto owner = Cache::create(config_for(multi_process));
+    REQUIRE(owner.has_value());
+    REQUIRE((*owner)->add_volume(volume).has_value());
+    REQUIRE((*owner)->start().has_value());
+    file = (*owner)->volume_files()[0].file_path;
+  }
+  std::filesystem::resize_file(file, kClaimed);  // sparse
+  {
+    std::fstream f(file, std::ios::in | std::ios::out | std::ios::binary);
+    f.seekp(offsetof(VolumeHeader, volume_size));
+    f.write(reinterpret_cast<const char*>(&kClaimed), sizeof(kClaimed));
+    REQUIRE(f.good());
+  }
+  volume.path = file;
+  volume.size = 0;
+  Volume opener(volume, config_for(multi_process).multi_process_config);
+  CHECK(opener.initialization_bytes() == 0);
+  const auto opened = opener.open();
+  REQUIRE_FALSE(opened.has_value());
+  CHECK(opened.error() == CacheError::InvalidConfiguration);
+  CHECK(opener.config().size == 0);
+  CHECK(std::filesystem::file_size(file) == kClaimed);
+}
+
 TEST_CASE("reset gate: the layout check does not depend on the file's name",
           "[reset-gate-spawn][multiprocess][open]") {
   constexpr size_t kMiB = size_t{1024} * 1024;
