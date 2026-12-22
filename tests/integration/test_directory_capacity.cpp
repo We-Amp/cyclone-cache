@@ -34,6 +34,11 @@ namespace {
 
 constexpr size_t kMiB = static_cast<size_t>(1024 * 1024);
 
+// The smallest round size with both tiers: a small tier of one 128 MiB stripe
+// and a default volume of at least that size.  Creating a volume writes the
+// whole file on Windows, so the tests do not use a larger one.
+constexpr size_t kTwoTierSize = 257 * kMiB;
+
 class TempDir {
  public:
   TempDir() {
@@ -106,7 +111,7 @@ TEST_CASE("Directory capacity: the small tier fills with small entries",
     TempDir dir;
     auto cache = Cache::create(mp_config(10)).value();
     REQUIRE(
-        cache->add_volume(dir.path("cyclone.dat"), 1024 * kMiB).has_value());
+        cache->add_volume(dir.path("cyclone.dat"), kTwoTierSize).has_value());
     REQUIRE(cache->small_tier_active());
     REQUIRE(cache->start().has_value());
 
@@ -156,7 +161,7 @@ TEST_CASE("Directory capacity: per-tier eviction counts survive the process",
   uint64_t evicted = 0;
   {
     auto cache = Cache::create(mp_config(10)).value();
-    REQUIRE(cache->add_volume(path, 1024 * kMiB).has_value());
+    REQUIRE(cache->add_volume(path, kTwoTierSize).has_value());
     REQUIRE(cache->start().has_value());
     const std::vector<std::byte> payload(64, std::byte{0x44});
     // 1.5 entries per directory slot: many buckets overflow, the data area
@@ -183,7 +188,7 @@ TEST_CASE("Directory capacity: per-tier eviction counts survive the process",
   }
   {
     auto cache = Cache::create(mp_config(10)).value();
-    REQUIRE(cache->add_volume(path, 1024 * kMiB).has_value());
+    REQUIRE(cache->add_volume(path, kTwoTierSize).has_value());
     REQUIRE(cache->start().has_value());
     const CacheStats stats = cache->stats();
     CHECK(stats.bucket_full_evictions == 0);  // process-local

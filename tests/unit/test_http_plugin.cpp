@@ -756,11 +756,15 @@ TEST_CASE("HttpAlternatePlugin check_freshness", "[http]") {
 TEST_CASE("HttpAlternatePlugin no-cache forces revalidation of fresh entries",
           "[http]") {
   auto plugin = create_http_alternate_plugin();
+  // One time for the responses and the check: a response stamped a second
+  // after the context's clock counts as one from the future, which is stale.
+  const std::time_t now = std::time(nullptr);
   FreshnessContext fctx;
+  fctx.now = std::chrono::system_clock::from_time_t(now);
 
   auto check = [&](const char *cache_control) {
     HttpCacheAlt alt;
-    alt.set_response_time(std::time(nullptr));
+    alt.set_response_time(now);
     alt.set_response_header("Cache-Control", cache_control);
     auto meta = alt.serialize();
     CacheVariant variant{CacheKey("nc"),
