@@ -6,12 +6,12 @@ This file provides context and guidance for contributors (human and AI-assisted)
 
 This is a shared library used by both PageSpeed products:
 
-- **the PageSpeed optimizer** (`We-Amp/pagespeed-optimizer`) — uses Cyclone via Bazel
-- **mod_pagespeed** (`We-Amp/mod_pagespeed`) — uses Cyclone via a vendored copy
+- **the PageSpeed optimizer** (`We-Amp/pagespeed-optimizer`) — uses Cyclone via Bazel `git_repository`
+- **mod_pagespeed** (`We-Amp/mod_pagespeed`) — uses Cyclone via Bazel `git_repository`
 
 This repo is the source of truth for Cyclone, consumed by both engines via a
-downstream Bazel `git_repository` (branch `main`, pinned to a commit at
-release). The copies embedded in consumer checkouts — under `reference/` or
+downstream Bazel `git_repository`, always pinned to a commit. The copies
+embedded in consumer checkouts — under `reference/` or
 `vendor/` directories there — are consumers overwritten on sync, so make ALL
 Cyclone edits here. Before editing, run `git rev-parse --show-toplevel` and
 `pwd` to confirm your checkout path is NOT under a `reference/` or `vendor/`
@@ -23,25 +23,27 @@ all paths to the resolved toplevel.
 
 **Design decisions** this repo relies on, stated in plain words:
 
-- Cyclone is consumed downstream via a Bazel `git_repository` (branch `main`),
-  pinned to a commit at release.
+- Cyclone is consumed downstream via a Bazel `git_repository`, always pinned
+  to a commit.
 - This `CLAUDE.md` / `AGENTS.md` pair follows the cross-repo AI-agent
   ergonomics standard shared by all We-Amp repositories.
 
-## mod_pagespeed 2.1 Integration
+## PageSpeed Optimizer Integration
 
-This is the Cyclone cache library, used as the storage layer for mod_pagespeed
-2.1. It is built as a Bazel dependency (`@cyclone` in `MODULE.bazel`) via a
-custom BUILD file at `third_party/cyclone.BUILD`. **When working on
-mod_pagespeed 2.1, use Bazel (not CMake) to build and test.**
+Cyclone is the storage layer of the PageSpeed optimizer
+(`We-Amp/pagespeed-optimizer`). There it is built as a Bazel dependency
+(`@cyclone` in `MODULE.bazel`) via a custom BUILD file at
+`third_party/cyclone.BUILD`. **When working in the optimizer repo, use Bazel
+(not CMake) to build and test.**
 
-### How PageSpeed Uses Cyclone
+### How the Optimizer Uses Cyclone
 
-- **Nginx module** uses the C API (`cyclone_c.h`) for cache reads/writes
+- **Nginx module** goes through `PageSpeedCache`, not the C API (`cyclone_c.h`)
 - **Worker** uses the C++ API directly (`cyclone::` namespace)
 - **PageSpeedCache** (`lib/cache/cache.h`) wraps Cyclone with alternate metadata
   encoding, capability mask selection, and content-type-aware freshness
-- Cache keys are `SHA-256(URL, hostname)` with multiple alternates per key
+- Cache keys are SHA-256 over a key namespace, scheme, host and URL
+  (`PageSpeedCache::ComposeKeyPreNormalized`), with multiple alternates per key
 - Cross-process sharing requires `enable_mmap_directory = true` on both processes
 
 ### Testing Cyclone Integration
@@ -130,7 +132,8 @@ need `VCPKG_ROOT`; the `*-zig` presets disable tests/examples/benchmarks.
 CI runs on GitHub-hosted runners only: a build-and-test matrix
 (`ubuntu-latest`, `windows-latest`, `macos-latest`) that configures with
 `cmake -B build -DCMAKE_BUILD_TYPE=Release -DCYCLONE_USE_BUNDLED_SHA256=ON`,
-builds, and runs the test binary, plus an Apache RAT license-audit job
+builds, and runs the tests with `ctest -j`, plus an OpenSSL-backend build, a
+public-hygiene check and an Apache RAT license-audit job
 (`bash tools/ci/rat.sh`). The bundled-SHA256 build is hermetic: no OpenSSL or
 vcpkg dependency. The reference local build, with the LLVM 20 toolchain the
 project pins:
@@ -143,8 +146,9 @@ cmake --build build -j$(nproc)
 (cd build && ./cyclone-tests)
 ```
 
-Run the test binary directly rather than `ctest -j`: the Catch2 cases share a
-fixed on-disk temp path, so parallel test processes race on file sharing.
+`ctest --test-dir build -j --output-on-failure` runs the same tests in
+parallel, as CI does: each test process uses its own private temp directory,
+and cases tagged `[serial]` are registered with `RUN_SERIAL`.
 
 ## Linting (required gate — match exactly)
 
@@ -183,13 +187,13 @@ clang-tidy (needs `build/compile_commands.json`, emitted by
 
 ```bash
 cmake -B build -DCMAKE_CXX_COMPILER=clang++-20 -DCYCLONE_USE_BUNDLED_SHA256=ON
-run-clang-tidy-20 -p build "cyclone/(src|include/cyclone|tests|benchmarks)/.*\.(cpp|cc)$"
+run-clang-tidy-20 -p build "$PWD/(src|include/cyclone|tests|benchmarks)/.*\.(cpp|cc)$"
 ```
 
-The leading `cyclone/` in the tidy regex is intentional: it matches the
-`cyclone/` source-tree directory segment in the absolute paths CMake writes
-into `compile_commands.json` (e.g. a `…/cyclone/cyclone/…` checkout nested
-inside a parent directory of the same name). Lint is a pure CMake build — no
+Run it from the repository root. The regex is matched against the absolute
+paths CMake writes into `compile_commands.json`; the `$PWD/` prefix selects this
+repo's own sources whatever the checkout directory is called and leaves out
+fetched dependencies under `build/_deps/`. Lint is a pure CMake build — no
 Bazel involved.
 
 ## Project Structure
@@ -448,7 +452,8 @@ Security fixes are not opened as public pull requests or issues; follow `SECURIT
 ### Performance Considerations
 
 - Avoid allocations in hot paths (use `probe_each` instead of `probe_all`)
-- Use shared locks for read operations
+- Keep the read path lock-free: readers take no stripe lock (see "Concurrency
+  invariants you must NOT break")
 - Pre-allocate buffers when size is known
 - RAM cache is checked before disk
 - Memory-mapped I/O for disk reads
@@ -542,7 +547,7 @@ ASan build without reproducing the exact flags above, the one-flag
 
 1. Run benchmarks to establish baseline: `./build/performance_baseline`
 2. Profile with appropriate tools (perf, Instruments)
-3. Consider: reducing allocations, using shared locks, pre-allocation
+3. Consider: reducing allocations, shortening write-side critical sections, pre-allocation
 4. Run tests after changes: `ctest --test-dir build`
 5. Re-run benchmarks to verify improvement
 
@@ -611,6 +616,7 @@ design record for shipped work (background, not a task list);
 | [doc/kv-cache-benchmark/kv-churn-spec.md](doc/kv-cache-benchmark/kv-churn-spec.md) | Bounded-capacity churn spec and decision criteria (rounds 4–6) | Current (v1) |
 | [doc/design/wrap-retention.md](doc/design/wrap-retention.md) | Keep the previous pass readable past a wrap (clean frontier, pass stamp) | Design/plan — implemented, default on |
 | [doc/design/verified-state.md](doc/design/verified-state.md) | Share and persist the CRC-verified verdict across processes and restarts (per-stripe token table, nonce, seal) | Design proposal — shelved (per-process CRC-cache fix shipped in #24) |
+| [doc/design/writer-admission-control.md](doc/design/writer-admission-control.md) | Hold back large writes when the device is saturated (`CacheConfig::write_behind`) | Prototype — opt-in, default off |
 
 Historical fix-logs are archived separately from the living docs — they record
 completed work and are not current spec.
