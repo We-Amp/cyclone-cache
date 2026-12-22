@@ -37,13 +37,33 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   another process owns.** Such an open takes the newest cache file, but the
   process mode the file was created in was not checked: an opener without
   multi-process mode overwrote the entries of a multi-process cache, and the
-  reverse was possible too. An open without a size now never resets a valid
-  volume. If the file's process mode, eviction mode (`wrap_retention`) or
-  stripe layout is not the opener's, `start()` fails with
-  `InvalidConfiguration` (C API: `CYCLONE_INVALID_ARGUMENT`) and prints the
-  reason. Before, an eviction-mode or layout mismatch reset the file when no
-  other process held it, and was refused with `ResetRefusedLivePeer`
-  otherwise. Opens with a size are unchanged.
+  reverse was possible too. If the file's process mode, eviction mode
+  (`wrap_retention`) or stripe layout is not the opener's, an open without a
+  size now leaves the volume as it is, whether or not another process holds
+  it: `start()` fails with `InvalidConfiguration` (C API:
+  `CYCLONE_INVALID_ARGUMENT`) and prints the reason. Before, an eviction-mode
+  or layout mismatch reset the file when no other process held it, and was
+  refused with `ResetRefusedLivePeer` otherwise. An open with a size now
+  checks the recorded process mode too: on a mismatch it is refused with
+  `ResetRefusedLivePeer` while another process holds the file, and resets the
+  file otherwise.
+- **An open without a size never resets a cache file of another format.** On
+  an explicit path or a renamed file it took the size from such a file and
+  then reset it when no other process held it. Now `start()` fails with
+  `IncompatibleVersion` (C API: `CYCLONE_INCOMPATIBLE_VERSION`), prints both
+  format numbers and leaves the file as it is. The same `Cache` started again
+  also created or reset a file, because it kept the size it had found the
+  first time. So an open without a size never creates a volume and never
+  resets one, at any `start()`.
+- **A process that opened a cache without a size could overwrite part of the
+  entries of the cache's owner when only their stripe sizes differed.** Two
+  stripe sizes can give the same number of stripes, and only the number was
+  compared. A volume now records its complete layout, and an open without a
+  size works with exactly that layout or fails with `InvalidConfiguration`,
+  in both process modes. To attach, give the opener the owner's
+  `stripe_size`. A cache file written by a development build that did not
+  record the layout yet is refused as well, until it is removed; opens with
+  a size still use it.
 - **A cache with more than one default volume used only part of each
   volume.** Keys were routed to a volume and to a stripe inside it by the
   same hash bits, so each volume reached only 1/gcd(volumes, stripes) of its
@@ -501,7 +521,10 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   (new header `cyclone/reclaim.hpp`) does the same for one directory and, on
   request, removes files of the current format that no cache uses any more.
   Works on Linux, macOS and Windows. A file is removed only when no process
-  has it open, and never on a network or shared filesystem. C API:
+  has it open, only in the directory the cache's own files are in, and only on
+  a filesystem known to be local (for example ext4, XFS, Btrfs, ZFS, tmpfs,
+  overlayfs, APFS, NTFS); on any other, nothing is removed. One pass checks at
+  most 1024 files per directory. C API:
   `cyclone_cache_set_reclaim_policy()` and `cyclone_reclaim_cache_files()`.
   - Turn it on only where the directory belongs to this cache. Two servers
     sharing one directory with different sizes or versions remove each other's
@@ -729,6 +752,22 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   through every retry, and is counted in `CacheStats::lock_degraded_opens`. A
   reset refused because another process uses the volume is still reported at
   once.
+- An open without a size takes the size from the volume's header instead of
+  the length of the file, so its memory use follows the volume that was
+  created. **A file made in advance (for example with `truncate` or
+  `fallocate`) and opened with size 0 is no longer initialized:** `start()`
+  refuses it with `Corrupted` and leaves it as it is. Give the size instead,
+  and the cache creates its file itself. The same holds for any file without a
+  valid header, or shorter than its header says.
+- `Cache::start()` no longer waits without a limit for other processes that
+  are opening the same volumes. After the limit it fails with `Timeout` and
+  prints the reason; the volume is not touched, and another `start()` can
+  succeed. The limit covers all volumes together. By default it is 30 seconds
+  plus the time to write what initialization writes at 25 MB/s (30.5 s for a
+  1 GiB cache on Linux), and at most 5 minutes;
+  `CacheConfig::open_wait_limit` sets another one. C callers get the default.
+  On Windows a new file is written out in full, so the first start of several
+  processes on a very large cache on a slow disk can need a higher limit.
 - **Cache file format 10: every cache starts empty once after the
   upgrade.** Each stripe's directory is now sized from the stripe instead of
   being fixed at 16,384 buckets (65,536 entries): one bucket of four entries

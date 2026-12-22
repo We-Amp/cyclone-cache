@@ -769,20 +769,70 @@ the new binary with `wrap_retention = false` (C API:
 **The process mode must match too.** Whether multi-process mode is on is part
 of the file name for an open with a size, so the two modes use separate files.
 An open without a size takes the newest file of the format, whichever mode
-created it, and `VolumeHeader::mmap_directory` records that mode.
+created it, and `VolumeHeader::mmap_directory` records that mode. An open with
+a size checks it as well: if the recorded mode is not its own, it is refused
+(`ResetRefusedLivePeer`) while another process holds the file, and resets the
+file otherwise.
 
-**An open without a size never resets a valid volume.** It attaches to a file
-that another process owns and sized, so a mismatch means that its own settings
-are wrong. If the process mode, the eviction mode or the stripe layout is not
-the file's, `start()` fails with `InvalidConfiguration` and prints the reason
-on stderr, whether or not another process holds the file and whatever
-`auto_reset_on_incompatible` says. The owner finds its entries intact when it
-restarts. Only a file without a valid header, or of another format version, is
-still reset by such an open, through the live-peer gate.
+**An open without a size never creates a volume and never resets one.** It
+attaches to a file that another process owns and sized, so a mismatch means
+that its own settings are wrong. If the process mode, the eviction mode or the
+stripe layout is not the file's, `start()` fails with `InvalidConfiguration`;
+if the file has another format number, with `IncompatibleVersion`. It prints
+the reason on stderr, whether or not another process holds the file and
+whatever `auto_reset_on_incompatible` says. The owner finds its entries intact
+when it restarts. The size comes from the volume's header, not from the length
+of the file; a file without a valid header, or shorter than its header says, is
+refused with `Corrupted` and left as it is.
+
+The layout has to be exactly the owner's: the header records a fingerprint of
+it (`VolumeHeader::layout_fingerprint`: the stripe count and sizes, the
+directory buckets, the process mode and the directory version). An opener
+without a size takes the volume size from the file but not the stripe size, so
+give it the `stripe_size` of a volume that was created with an explicit one.
+The check does not depend on the file's name.
 
 After an upgrade or a resize, such an opener can start before the owner and
-find only the old file. If it is refused then, start it again once the owner is
-running, as when the owner has not created the volume yet.
+find only the old file, or none. Once the owner is running, create the `Cache`
+again and start that one: `add_volume()` chooses the file, so another `start()`
+of the same `Cache` looks at the old one again. The size is read from the file
+at every `start()`, so the same `Cache` also attaches to a file that its owner
+has created again with another size.
+
+**A start waits a limited time for other openers.** Processes open a volume one
+after the other, and the first one initializes it. After the limit `start()`
+fails with `Timeout` and prints the limit and the reason on stderr; it never
+uses a volume without its turn. The limit is one for the whole `start()`, all
+volumes together. Set it with `CacheConfig::open_wait_limit` (C++ only; C
+callers get the default). The default, 0, is automatic: 30 seconds plus the
+time to write, at 25 MB/s, what initialization writes, and at most 5 minutes in
+all. A limit you set is not capped. What initialization writes is the
+directories of all volumes, and on Windows also the part of the file that is
+not there yet, because the C runtime fills it with zeros. An open without a
+size takes the volume from the header of the existing file, and has 30 seconds
+when that is not a volume it matches.
+
+| Total size | Stripes | Default limit | On Windows, for a new file |
+|---|---|---|---|
+| 128 MiB | automatic / 128 MiB | 30.1 s / 30.0 s | 35 s |
+| 1 GiB | automatic / 128 MiB | 30.5 s / 30.2 s | 73 s |
+| 10 GiB | automatic / 128 MiB | 31.2 s / 32.3 s | 5 min |
+| 100 GiB | automatic / 128 MiB | 41.5 s / 53.0 s | 5 min |
+| 1 TiB | automatic / 128 MiB | 148 s / 266 s | 5 min |
+
+These are for multi-process mode; a single-process cache writes about a quarter
+of the directory bytes.
+
+**The first start on a very large new file on a slow Windows disk can need an
+explicit limit.** The whole file is written then: at 100 MB/s, 100 GiB take 18
+minutes, and processes that start together with the first one give up after 5.
+Set a limit above the time your disk needs, or let one process start first and
+the others when it is running. The same holds for any disk that needs longer
+than the automatic limit.
+
+Lower it when a start must not take long, for example under a service manager
+with its own time limit. After a `Timeout` it is worth starting again: by then
+the other process may be done.
 
 The guarantee is bounded: holds longer than
 `CacheConfig::lease_wrap_ceiling` (default 60s) are not protected — a
@@ -861,7 +911,7 @@ removes it once no process has it open; see "Removing Old Cache Files" in
 [api-reference.md](api-reference.md) for when not to turn that on.
 
 A file that carries the current name but another major version in its header is
-reset (reinitialized) with the current format. With
+reset (reinitialized) with the current format by an open with a size. With
 `auto_reset_on_incompatible = false`, the open fails with
 `IncompatibleVersion` instead.
 

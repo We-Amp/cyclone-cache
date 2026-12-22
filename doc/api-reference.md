@@ -74,10 +74,12 @@ Adds a storage volume to the cache.
 **Parameters:**
 - `config`: Volume configuration, or
 - `path`: Path to cache file
-- `size`: Size in bytes (0 = use file size). An open with size 0 never
-  creates a volume and never resets a valid one: `start()` fails with
-  `InvalidConfiguration` if the file's process mode, eviction mode or layout
-  is not this cache's
+- `size`: Size in bytes (0 = use the size of the existing volume, from its
+  header). An open with size 0 never creates a volume and never resets one:
+  `start()` fails with `InvalidConfiguration` if the file's process mode,
+  eviction mode or layout is not this cache's, and with `IncompatibleVersion`
+  if it has another format number. If the volume was created with an explicit
+  `stripe_size`, set the same one here
 
 **Returns:**
 - `void` on success
@@ -89,6 +91,12 @@ std::expected<void, CacheError> start();
 ```
 
 Starts the cache, initializing all volumes and enabling operations.
+
+Fails with `CacheError::Timeout` when other processes keep its volumes from
+being opened for longer than `CacheConfig::open_wait_limit`. For a volume added
+with size 0, it fails with `CacheError::Corrupted` when the file has no valid
+header, and with `CacheError::IncompatibleVersion` when its format is another
+one. See [multi-process.md](multi-process.md).
 
 ```cpp
 void stop();
@@ -724,6 +732,11 @@ struct CacheConfig {
     // See "Removing Old Cache Files" below.
     ReclaimPolicy reclaim_policy = ReclaimPolicy::kOff;
 
+    // How long start() waits at most for other processes that are opening the
+    // same volumes, for all volumes together.  0 = automatic: 30 s plus the
+    // time to initialize them at 25 MB/s.  See multi-process.md.
+    std::chrono::milliseconds open_wait_limit{0};
+
     // Eviction mode (default: true = retention; false = flush).  Persisted
     // per volume at creation.  See "Wrap Retention" below.
     bool wrap_retention = true;
@@ -935,9 +948,14 @@ of a volume of the live set in that directory (or of an entry in
 `ReclaimOptions::extra_base_stems`). It is then removed only if all of this
 holds, and silently kept otherwise:
 
-- The directory is on a local filesystem. On network and shared filesystems
-  (NFS, SMB, 9p, FUSE, Ceph, AFS, GFS2, OCFS2, a remote Windows drive) locks do
-  not show a holder on another machine, so nothing is removed there.
+- The directory is on a filesystem known to be local: ext2/3/4, XFS, Btrfs,
+  ZFS, F2FS, bcachefs, tmpfs, ramfs or overlayfs on Linux; APFS, HFS+, UFS, ZFS
+  or tmpfs on macOS and BSD; a fixed, removable or RAM drive on Windows. On
+  others, locks may not show a holder on another machine, so nothing is removed
+  there and one line on stderr says so.
+- The directory is the one the live set uses: the file of a live volume
+  configured there is in it. Without such a volume there is nothing to compare
+  with; the caller vouches for the directory with `extra_base_stems`.
 - No process has the file open or is opening it. The check stays in force
   until the file is gone.
 - It is a plain file with a single link, owned by the volume's owner
@@ -959,6 +977,8 @@ Things to know:
   newer version's files as well.
 - **An overlapping restart keeps the old file.** While old worker processes
   still serve from it, it is held; the next start after they exit removes it.
+- **One pass checks at most 1024 files** per directory. Of more, it checks a
+  random choice and prints one line; later passes get to the others.
 - A failure to remove a file never fails `start()`. `start()` prints one line
   per removed file on stderr; `reclaim_cache_files()` returns the list.
   `CacheStats::reclaimed_bytes` has the total.
@@ -1012,9 +1032,9 @@ Rules:
   live-peer gate as a format change: refused with `ResetRefusedLivePeer`
   while another process holds the volume, `IncompatibleVersion` when
   `VolumeConfig::auto_reset_on_incompatible` is off, and a cold reset
-  otherwise.  An open without a size is always refused, with
-  `InvalidConfiguration`.  **Every process sharing a cache must use the same
-  setting.**
+  otherwise.  An open without a size is refused with `InvalidConfiguration`
+  instead, whether or not another process holds the volume.  **Every process
+  sharing a cache must use the same setting.**
 - Retention roughly doubles the number of directory entries that resolve.
   That is ample for KV blocks and for small objects in 32 MB stripes; on
   large-stripe, small-object volumes the 65 536-entry directory already
@@ -1361,7 +1381,7 @@ struct VolumeConfig {
     // Path to cache file (required)
     std::string path;
 
-    // Volume size in bytes (0 = use file size)
+    // Volume size in bytes (0 = use the existing volume's size)
     size_t size = 0;
 
     // Which tier this volume serves (default: Tier::kDefault).  Set

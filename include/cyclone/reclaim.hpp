@@ -62,10 +62,15 @@ struct ReclaimOptions {
   // volumes in `dir`, for a directory no live cache uses.  Each is the file
   // name a volume there was configured with: "cache" covers
   // "cache-<M>-<16 hex>" and the legacy "cache", "cyclone.dat" covers
-  // "cyclone-<M>-<16 hex>.dat" and the legacy "cyclone.dat".
+  // "cyclone-<M>-<16 hex>.dat" and the legacy "cyclone.dat".  With no live
+  // volume in `dir` there is nothing to check the directory against: make
+  // sure that `dir` is the one you mean.
   std::vector<std::string> extra_base_stems;
 };
 
+// Give `dir` the way the volumes are configured (the same path to their
+// directory, not another link to it): it is compared with theirs as written.
+//
 // Removes old cache files from `dir`: a file whose name has the base name of
 // a live set volume in `dir` (or one of extra_base_stems) and is of another
 // format, the legacy file at a volume's configured path, and with
@@ -74,14 +79,22 @@ struct ReclaimOptions {
 //
 // Each file is removed only after all of these hold, checked in this order;
 // any failure skips the file:
-//   - the directory is not on a network or shared filesystem (NFS, SMB/CIFS,
-//     9p, FUSE, Ceph, AFS, GFS2, OCFS2; a remote drive on Windows);
+//   - the directory is on a filesystem known to be local: ext2/3/4, XFS,
+//     Btrfs, ZFS, F2FS, bcachefs, tmpfs, ramfs or overlayfs on Linux; APFS,
+//     HFS+, UFS, ZFS or tmpfs on macOS and BSD; a fixed, removable or RAM
+//     drive on Windows.  On any other one, nothing is removed;
+//   - it is the live set's directory: when live set volumes are configured in
+//     `dir`, the file of at least one of them is in it, and only volumes whose
+//     file is lend their base name.  Without any there is nothing to compare,
+//     and only extra_base_stems gives base names;
 //   - it is not a file of a live set volume;
+//   - it is a plain file with one link and an allowed owner (see below), as
+//     far as can be told before it is locked;
 //   - no process has it open: POSIX takes the volume's init lock and its
 //     lifetime lock exclusively, without waiting; Windows opens it with no
 //     sharing;
-//   - it is a plain file (never a symbolic link or reparse point) with one
-//     link, owned by the owner of the volume whose base name it has
+//   - it still is a plain file with one link (never a symbolic link or reparse
+//     point), owned by the owner of the volume whose base name it has
 //     (VolumeConfig::owner, else this process's user), or by root with a
 //     valid volume header when this process is root (Windows: this process's
 //     user, or Administrators or SYSTEM with a valid volume header when
@@ -89,6 +102,8 @@ struct ReclaimOptions {
 //   - it is old enough (orphans with an incomplete live set only);
 //   - it still is the file at that name, and it starts with a valid volume
 //     header (a legacy file may also be empty).
+// One call checks at most 1024 files.  Of more, it checks a random choice and
+// prints one line on stderr; call it again for the others.
 // The file is unlinked while the locks are held.  Returns the files removed,
 // for one log line each, and adds their bytes to the reclaimed_bytes of the
 // first cache of the live set.  Never throws.
