@@ -56,8 +56,11 @@ void AdaptiveThreadPool::request_stop() {
   // lock the workers may re-enter: this only flips flags and
   // notifies the pause CV.  The caller (OptimizationEngine::request_stop())
   // stops the WorkQueue first, unblocking any worker parked in get_task().
-  _stopping.store(true, std::memory_order_release);
-  _paused.store(false, std::memory_order_release);
+  {
+    std::lock_guard lock(_pause_mutex);  // see resume()
+    _stopping.store(true, std::memory_order_release);
+    _paused.store(false, std::memory_order_release);
+  }
   _pause_cv.notify_all();
 }
 
@@ -104,7 +107,12 @@ void AdaptiveThreadPool::pause() {
 }
 
 void AdaptiveThreadPool::resume() {
-  _paused.store(false, std::memory_order_release);
+  {
+    // Under the mutex: a worker that has just found the pool paused is then
+    // either not past its check or already waiting for the notify.
+    std::lock_guard lock(_pause_mutex);
+    _paused.store(false, std::memory_order_release);
+  }
   _pause_cv.notify_all();
 }
 
@@ -194,6 +202,22 @@ ThreadPoolStats AdaptiveThreadPool::stats() const {
   return result;
 }
 
+void AdaptiveThreadPool::wait_while_paused() {
+  std::unique_lock lock(_pause_mutex);
+  _pause_cv.wait(lock, [this] {
+    if (!_paused.load(std::memory_order_acquire) ||
+        _stopping.load(std::memory_order_acquire)) {
+      return true;
+    }
+#ifdef CYCLONE_TEST_SEAMS
+    if (auto *const hook = s_before_wait_hook_for_test.exchange(nullptr)) {
+      (*hook)();
+    }
+#endif
+    return false;
+  });
+}
+
 void AdaptiveThreadPool::worker_loop(uint64_t generation) {
   // spawn_worker() already counted this worker as live.  The guard settles
   // the live and active counts and registers the exit on EVERY way out of
@@ -235,11 +259,7 @@ void AdaptiveThreadPool::worker_loop(uint64_t generation) {
 
     // Wait if paused
     if (_paused.load(std::memory_order_acquire)) {
-      std::unique_lock lock(_pause_mutex);
-      _pause_cv.wait(lock, [this] {
-        return !_paused.load(std::memory_order_acquire) ||
-               _stopping.load(std::memory_order_acquire);
-      });
+      wait_while_paused();
       if (_stopping.load(std::memory_order_acquire)) {
         break;
       }
@@ -258,11 +278,7 @@ void AdaptiveThreadPool::worker_loop(uint64_t generation) {
     // task per parked worker, and a task dequeued into a stop is dropped
     // like the items still queued.
     if (_paused.load(std::memory_order_acquire)) {
-      std::unique_lock lock(_pause_mutex);
-      _pause_cv.wait(lock, [this] {
-        return !_paused.load(std::memory_order_acquire) ||
-               _stopping.load(std::memory_order_acquire);
-      });
+      wait_while_paused();
     }
     if (_stopping.load(std::memory_order_acquire)) {
       break;

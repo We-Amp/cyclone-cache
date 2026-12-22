@@ -7,11 +7,13 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <latch>
 #include <mutex>
 #include <queue>
 #include <stdexcept>
 #include <thread>
+#include <utility>
 
 #include "optimization/adaptive_pool.hpp"
 
@@ -101,6 +103,36 @@ ThreadPoolStats wait_for_stats(const AdaptiveThreadPool& pool, Pred settled) {
   }
   return stats;
 }
+
+#ifdef CYCLONE_TEST_SEAMS
+// Holds a waiter between its check and its wait until `wake` (run on another
+// thread) has returned.  A wake that takes the waiter's mutex cannot return
+// there, so the hold also ends after a short time.
+class WakeBetweenCheckAndWait {
+ public:
+  explicit WakeBetweenCheckAndWait(std::function<void()> wake)
+      : _waker([this, wake = std::move(wake)] {
+          _held.wait();
+          wake();
+          _woken.store(true);
+        }) {}
+  ~WakeBetweenCheckAndWait() { _waker.join(); }
+
+  const std::function<void()> hook = [this] {
+    _held.count_down();
+    const auto end =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+    while (!_woken.load() && std::chrono::steady_clock::now() < end) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  };
+
+ private:
+  std::latch _held{1};
+  std::atomic<bool> _woken{false};
+  std::thread _waker;
+};
+#endif
 
 }  // namespace
 
@@ -821,3 +853,46 @@ TEST_CASE("AdaptiveThreadPool counts a worker as live when it is spawned",
     provider.reset();
   }
 }
+
+#ifdef CYCLONE_TEST_SEAMS
+TEST_CASE("AdaptiveThreadPool wakes a paused worker that is about to wait",
+          "[pool][optimization][regression]") {
+  const auto config = default_config();
+  MockTaskProvider provider;
+  AdaptiveThreadPool pool(config, provider);
+  pool.start();
+
+  bool stopping = false;
+  SECTION("resume") {}
+  SECTION("stop") { stopping = true; }
+
+  std::atomic<bool> executed{false};
+  bool woken = false;
+  {
+    WakeBetweenCheckAndWait race([&] {
+      if (stopping) {
+        pool.request_stop();
+      } else {
+        pool.resume();
+      }
+    });
+    AdaptiveThreadPool::s_before_wait_hook_for_test = &race.hook;
+
+    pool.pause();
+    provider.add_task([&] { executed = true; });
+    provider.signal_stop();  // The worker exits after this task.
+
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (pool.thread_count() != 0 && std::chrono::steady_clock::now() < end) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    woken = pool.thread_count() == 0;
+  }
+  if (!woken) {
+    pool.resume();  // Notifies again, so a failure does not hang the test.
+  }
+  pool.stop();
+  CHECK(woken);
+  CHECK(executed.load() == !stopping);
+}
+#endif
