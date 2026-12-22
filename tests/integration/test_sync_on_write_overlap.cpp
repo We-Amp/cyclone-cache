@@ -38,15 +38,6 @@ constexpr size_t kVolumeBytes = size_t{4} * 1024 * 1024;
 constexpr size_t kDocBytes = 2048;
 constexpr int kThreads = 16;
 constexpr int kPerThread = 2;
-constexpr int kDocs = kThreads * kPerThread;
-
-// Makes each fsync cost ~2 ms regardless of the filesystem (test seam).
-struct FsyncPause {
-  FsyncPause() { Volume::s_fsync_pause_us_for_test.store(2000); }
-  ~FsyncPause() { Volume::s_fsync_pause_us_for_test.store(0); }
-  FsyncPause(const FsyncPause &) = delete;
-  FsyncPause &operator=(const FsyncPause &) = delete;
-};
 
 std::vector<std::byte> make_content(std::byte fill) {
   return std::vector<std::byte>(kDocBytes, fill);
@@ -81,33 +72,44 @@ std::shared_ptr<Volume> open_volume(const std::string &path) {
 
 // POSIX only: on Windows the sync_on_write flush is part of the fill, a
 // flush of the mapped region under the write lock and the stripe mutex,
-// and fsync_fd() (the seam that makes each flush cost ~2 ms) is not on the
-// commit path, so commits there neither overlap nor pay the pause.
+// and fsync_fd(), where the test hook runs, is not on the commit path, so
+// commits there do not overlap.
 #ifndef _WIN32
 TEST_CASE(
     "sync_on_write: concurrent commits to one stripe overlap instead of "
     "serializing behind the flush",
     "[volume][concurrent][multiprocess][regression]") {
-  FsyncPause pause;
   TempCacheDir tmp("syncwrite");
   auto volume = open_volume(tmp.path());
   const auto content = make_content(std::byte{0x42});
 
-  // Sequential baseline: one commit at a time, flush latency included.
-  const auto seq_t0 = std::chrono::steady_clock::now();
-  for (int i = 0; i < kDocs; ++i) {
-    REQUIRE(write_doc(*volume, CacheKey("sync-write-seq-" + std::to_string(i)),
-                      content));
-  }
-  const auto seq_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::steady_clock::now() - seq_t0)
-                          .count();
+  // The first flush of every writer waits until all writers are in theirs.
+  // They meet only if no lock is held across the flush; the time a flush or
+  // the machine takes does not matter.  Serialized behind the flush, the
+  // first one waits in vain, and the deadline ends the test.
+  std::atomic<int> in_flush{0};
+  std::atomic<bool> met{false};
+  std::atomic<bool> gave_up{false};
+  std::function<void()> hook = [&] {
+    if (in_flush.fetch_add(1) + 1 == kThreads) {
+      met.store(true);
+    }
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (!met.load() && !gave_up.load()) {
+      if (std::chrono::steady_clock::now() > deadline) {
+        gave_up.store(true);
+      }
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    in_flush.fetch_sub(1);
+  };
+  Volume::s_fsync_hook_for_test.store(&hook);
+  struct Clear {
+    ~Clear() { Volume::s_fsync_hook_for_test.store(nullptr); }
+  } clear;
 
-  // The same commits from kThreads writers at once.  Serialized behind the
-  // flush this costs the same as the sequential run; with the flush off the
-  // locks it is a small fraction of it.
   std::atomic<int> failures{0};
-  const auto par_t0 = std::chrono::steady_clock::now();
   std::vector<std::thread> writers;
   for (int t = 0; t < kThreads; ++t) {
     writers.emplace_back([&, t] {
@@ -124,23 +126,13 @@ TEST_CASE(
   for (auto &writer : writers) {
     writer.join();
   }
-  const auto par_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                          std::chrono::steady_clock::now() - par_t0)
-                          .count();
+  Volume::s_fsync_hook_for_test.store(nullptr);
 
   REQUIRE(failures.load() == 0);
-  CAPTURE(seq_ms, par_ms);
-  REQUIRE(seq_ms >= kDocs);  // the seam makes each flush ~2 ms
-  REQUIRE(par_ms * 2 < seq_ms);
+  REQUIRE(met.load());
 
   // Every commit landed and serves its bytes back (the flush still
   // completes before each directory insert).
-  for (int i = 0; i < kDocs; ++i) {
-    auto rh =
-        volume->read_sync(CacheKey("sync-write-seq-" + std::to_string(i)));
-    REQUIRE(rh.has_value());
-    REQUIRE(rh->content().size() == kDocBytes);
-  }
   for (int t = 0; t < kThreads; ++t) {
     for (int i = 0; i < kPerThread; ++i) {
       auto rh = volume->read_sync(CacheKey(
