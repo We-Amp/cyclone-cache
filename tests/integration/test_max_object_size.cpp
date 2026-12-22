@@ -48,7 +48,12 @@ using namespace cyclone;
 namespace {
 
 constexpr size_t kMB = static_cast<size_t>(1024) * 1024;
-constexpr size_t kVolumeBytes = 256 * kMB;
+// One stripe that holds the objects of up to 4 MB most cases write.  Creating
+// a volume writes the whole file on Windows, so it is no larger than that.
+constexpr size_t kVolumeBytes = 32 * kMB;
+// For the cases with a 64 MB object or bound: the stripe must be larger than
+// the object, so that only the bound can reject it.
+constexpr size_t kLargeVolumeBytes = 256 * kMB;
 
 // RAM cache OFF everywhere in this file: the read-back oracles must measure
 // the committed disk write, not a RAM copy admitted before it.
@@ -61,13 +66,14 @@ CacheConfig bound_config(size_t max_object_size) {
 
 std::unique_ptr<Cache> make_cache(const TempCacheDir& dir,
                                   const CacheConfig& cfg,
+                                  size_t volume_size = kVolumeBytes,
                                   size_t stripe_size = 0) {
   auto created = Cache::create(cfg);
   REQUIRE(created.has_value());
   auto cache = std::move(*created);
   VolumeConfig vc;
   vc.path = dir.path();
-  vc.size = kVolumeBytes;
+  vc.size = volume_size;
   vc.stripe_size = stripe_size;
   REQUIRE(cache->add_volume(vc).has_value());
   REQUIRE(cache->start().has_value());
@@ -172,7 +178,8 @@ TEST_CASE("Plain writes enforce max_object_size", "[object_size][regression]") {
     // Single stripe: a document must fit one stripe's data area, so the
     // auto-sized stripes (a fraction of the volume) would reject a 64 MB+
     // object on geometry grounds regardless of the bound under test.
-    auto cache = make_cache(tmp, bound_config(0), kVolumeBytes);
+    auto cache =
+        make_cache(tmp, bound_config(0), kLargeVolumeBytes, kLargeVolumeBytes);
 
     // Past the DEFAULT 64 MB: proves the disable, not just a loose bound.
     const auto content = patterned(64 * kMB + 1);
@@ -283,7 +290,7 @@ TEST_CASE("C API write over the default max_object_size is rejected",
   std::string cache_path = tmp.path();
   CycloneCacheConfig config{};
   config.cache_path = cache_path.c_str();
-  config.cache_size_bytes = static_cast<uint64_t>(kVolumeBytes);
+  config.cache_size_bytes = static_cast<uint64_t>(kLargeVolumeBytes);
   config.ram_cache_size_bytes = 0;
   config.enable_checksum = 1;
   config.num_segments = 2;

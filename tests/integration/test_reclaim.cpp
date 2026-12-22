@@ -395,10 +395,10 @@ TEST_CASE("A small-tier file shared by two sizes is kept",
           "[reclaim][orphan]") {
   TempCacheDir dir;
   const std::string base = dir.path();
-  const auto start_with_small_tier = [&base](size_t size) {
+  const auto start_with_small_tier = [&base](size_t size, uint32_t percent) {
     CacheConfig config;
     config.set_ram_cache_size(0);
-    config.small_tier_percent = 10;
+    config.small_tier_percent = percent;
     auto cache = Cache::create(config);
     REQUIRE(cache.has_value());
     REQUIRE((*cache)->add_volume(base, size).has_value());
@@ -415,8 +415,11 @@ TEST_CASE("A small-tier file shared by two sizes is kept",
     return std::string();
   };
 
-  auto a = start_with_small_tier(1024 * kMB);
-  auto b = start_with_small_tier(1152 * kMB);
+  // Two sizes with one small-tier stripe each, and below one with two.  They
+  // are close to the smallest that have a small tier, because creating a
+  // volume writes the whole file on Windows.
+  auto a = start_with_small_tier(257 * kMB, 10);
+  auto b = start_with_small_tier(289 * kMB, 10);
   const std::string shared = file_of(*a, Tier::kSmall);
   const std::string main_a = file_of(*a, Tier::kDefault);
   const std::string main_b = file_of(*b, Tier::kDefault);
@@ -442,7 +445,7 @@ TEST_CASE("A small-tier file shared by two sizes is kept",
   // A live set that does not map the shared file and claims, wrongly, to be
   // complete: the file is an orphan by name, and only the cache that has it
   // open protects it.
-  auto c = start_with_small_tier(4096 * kMB);
+  auto c = start_with_small_tier(385 * kMB, 50);
   REQUIRE(file_of(*c, Tier::kSmall) != shared);
   const LiveSet only_c = live_set({c.get()}, true);
   CHECK(

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2024-2026 We-Amp B.V.
 
+#include <algorithm>
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <cstddef>
@@ -9,9 +10,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <span>
 #include <string>
 #include <vector>
 
+#include "core/crc32c.hpp"
 #include "core/document.hpp"
 #include "core/volume.hpp"
 #include "cyclone/cache.hpp"
@@ -475,17 +478,19 @@ TEST_CASE("Document version constants match volume header", "[version]") {
 // wrong bytes.  is_valid_and_compatible() is the gate; a foreign version must
 // read as a MISS.  This test pins that defense-in-depth.
 //
-// Non-vacuity, both load-bearing:
+// Non-vacuity, all load-bearing:
 //   * MULTI-PROCESS (mmap directory).  A single-process volume rebuilds an
 //     empty in-memory Directory on every open, so nothing would survive the
 //     reopen and every key would miss for the wrong reason.
 //   * ram_cache_size = 0.  A RAM hit would never touch the document at all.
+//   * A checksum that is valid for the aged record.  It covers the version byte
+//     (format v9), so a stale one would reject the record without the gate.
 // The reopened volume is asserted to still hold all N directory entries BEFORE
 // the reads, so a miss can only come from the version gate.
 TEST_CASE("Old-format documents miss instead of being misparsed",
           "[version][document][integration]") {
-  const std::string path =
-      create_temp_file(64, /*multi_process=*/true);  // 64MB
+  constexpr size_t kSizeMb = 10;  // the documents need well under 1 MB
+  const std::string path = create_temp_file(kSizeMb, /*multi_process=*/true);
   constexpr int kNumKeys = 40;
   const std::vector<std::byte> data(256, std::byte{0x5A});
 
@@ -500,7 +505,7 @@ TEST_CASE("Old-format documents miss instead of being misparsed",
   {
     auto cache = Cache::create(make_cache());
     REQUIRE(cache.has_value());
-    (*cache)->add_volume(path, static_cast<size_t>(64) * 1024 * 1024);
+    (*cache)->add_volume(path, kSizeMb * 1024 * 1024);
     REQUIRE((*cache)->start().has_value());
 
     for (int i = 0; i < kNumKeys; ++i) {
@@ -517,11 +522,9 @@ TEST_CASE("Old-format documents miss instead of being misparsed",
   // Phase 2: age every document on disk to a FOREIGN major version, exactly as
   // a peer running an older format would have written them.  Scan for document
   // headers (magic + a current version_major at the named wire offset) and bump
-  // the version byte.  From format v9 the document checksum covers the version
-  // byte too, so the CRC pass would reject the aged record as well; the
-  // version gate in DocumentReader still rejects it first, before any content
-  // is touched, and is what a foreign-format peer's (differently
-  // checksummed) records meet.
+  // the version byte, with the checksum such a peer would have stored.  The
+  // aged range is written back in one piece: many small writes can each wait a
+  // long time for a busy disk.
   size_t aged = 0;
   {
     std::fstream f(path, std::ios::in | std::ios::out | std::ios::binary);
@@ -535,6 +538,8 @@ TEST_CASE("Old-format documents miss instead of being misparsed",
     REQUIRE(static_cast<size_t>(f.gcount()) == file_size);
 
     const uint32_t magic = Document::kMagic;
+    size_t first = file_size;
+    size_t end = 0;
     for (size_t off = 0; off + Document::kHeaderSize <= file_size; ++off) {
       if (std::memcmp(buf.data() + off, &magic, sizeof(magic)) != 0) {
         continue;
@@ -543,13 +548,26 @@ TEST_CASE("Old-format documents miss instead of being misparsed",
       if (static_cast<uint8_t>(*ver) != Document::kVersionMajor) {
         continue;  // not a document header we wrote
       }
-      const auto foreign = static_cast<char>(Document::kVersionMajor + 1);
-      f.clear();
-      f.seekp(static_cast<std::streamoff>(off + Document::kVersionMajorOffset));
-      f.write(&foreign, 1);
+      *ver = static_cast<char>(Document::kVersionMajor + 1);
+      const auto record =
+          std::as_bytes(std::span<const char>(buf)).subspan(off);
+      const Document doc = Document::deserialize(record);
+      REQUIRE(doc.len >= Document::kHeaderSize);
+      REQUIRE(doc.len <= record.size());
+      const uint32_t crc =
+          crc32c_update(doc.checksum_header_seed(),
+                        record.first(doc.len).subspan(Document::kHeaderSize));
+      std::memcpy(buf.data() + off + Document::kChecksumOffset, &crc,
+                  sizeof(crc));
+      first = std::min(first, off);
+      end = off + Document::kHeaderSize;
       ++aged;
     }
+    REQUIRE(first < end);
+    f.seekp(static_cast<std::streamoff>(first));
+    f.write(buf.data() + first, static_cast<std::streamsize>(end - first));
     f.close();
+    REQUIRE(f.good());
   }
   INFO("document headers aged to a foreign version: " << aged);
   REQUIRE(aged >= kNumKeys);  // at least one header per document
@@ -560,7 +578,7 @@ TEST_CASE("Old-format documents miss instead of being misparsed",
   {
     auto cache = Cache::create(make_cache());
     REQUIRE(cache.has_value());
-    (*cache)->add_volume(path, static_cast<size_t>(64) * 1024 * 1024);
+    (*cache)->add_volume(path, kSizeMb * 1024 * 1024);
     REQUIRE((*cache)->start().has_value());
 
     // The volume was NOT wiped: the entries are all still there, so a miss

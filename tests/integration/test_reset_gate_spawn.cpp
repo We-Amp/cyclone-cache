@@ -750,8 +750,9 @@ TEST_CASE("reset gate: an unsized opener has the owner's layout or is refused",
   const bool multi_process = GENERATE(true, false);
 #ifdef _WIN32
   // Creating a volume writes the whole file here, so this test keeps to one
-  // small size.  The two cases before and after it use 2100 MiB volumes, and
-  // the layout arithmetic does not depend on the platform.
+  // small size (explicit stripes are at least 128 MiB).  The two cases before
+  // and after it use 2100 MiB volumes, and the layout arithmetic does not
+  // depend on the platform.
   const size_t size = size_t{130} * kMiB;
 #else
   const size_t size = GENERATE(size_t{64}, size_t{130}, size_t{300},
@@ -776,8 +777,12 @@ TEST_CASE("reset gate: an unsized opener has the owner's layout or is refused",
   };
   int attached = 0;
   int refused = 0;
+  // One file for all owners: each gets the previous one's under its own name
+  // and without a header, so it initializes the volume as in a new file.
+  TempCacheDir tmp;
+  std::string file;
   for (const size_t owners : stripe_sizes) {
-    TempCacheDir tmp;
+    CAPTURE(multi_process, size, owners);
     VolumeConfig volume;
     volume.path = tmp.path();
     volume.size = size;
@@ -785,10 +790,21 @@ TEST_CASE("reset gate: an unsized opener has the owner's layout or is refused",
     auto owner = Cache::create(config_for(multi_process));
     REQUIRE(owner.has_value());
     REQUIRE((*owner)->add_volume(volume).has_value());
+    const std::string own_file = (*owner)->volume_files()[0].file_path;
+    if (!file.empty()) {
+      std::filesystem::rename(file, own_file);
+      std::fstream f(own_file, std::ios::in | std::ios::out | std::ios::binary);
+      const std::string blank(VolumeHeader::kSize, '\0');
+      f.write(blank.data(), static_cast<std::streamsize>(blank.size()));
+      REQUIRE(f.good());
+    }
     REQUIRE((*owner)->start().has_value());
+    REQUIRE((*owner)->stats().resets_gate_verified == (file.empty() ? 0 : 1));
+    REQUIRE((*owner)->stats().current_entries == 0);
+    file = own_file;
     put(**owner, "key");
     for (const size_t openers : stripe_sizes) {
-      CAPTURE(multi_process, size, owners, openers);
+      CAPTURE(openers);
       volume.size = 0;
       volume.stripe_size = openers;
       auto opener = Cache::create(config_for(multi_process));
