@@ -147,6 +147,13 @@ class WorkQueue {
   // end never appears to exceed its start.
   WorkQueueStats stats() const;
 
+#ifdef CYCLONE_TEST_SEAMS
+  // TEST-SEAM BUILDS ONLY.  When set, called once by the next dequeue()
+  // after it has decided to wait and before it waits, with the mutex held.
+  static inline std::atomic<const std::function<void()> *>
+      s_before_wait_hook_for_test{nullptr};
+#endif
+
  private:
   void rebuild_heap();
   // Heap order: larger order_key first, ties by effective priority.

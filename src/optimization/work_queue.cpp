@@ -89,7 +89,15 @@ std::optional<WorkItem> WorkQueue::dequeue() {
   std::unique_lock lock(_mutex);
 
   _cv.wait(lock, [this] {
-    return !_heap.empty() || _stopped.load(std::memory_order_acquire);
+    if (!_heap.empty() || _stopped.load(std::memory_order_acquire)) {
+      return true;
+    }
+#ifdef CYCLONE_TEST_SEAMS
+    if (auto *const hook = s_before_wait_hook_for_test.exchange(nullptr)) {
+      (*hook)();
+    }
+#endif
+    return false;
   });
 
   if (_stopped.load(std::memory_order_acquire) && _heap.empty()) {
@@ -233,7 +241,12 @@ bool WorkQueue::empty() const {
 }
 
 void WorkQueue::stop() {
-  _stopped.store(true, std::memory_order_release);
+  {
+    // Under the mutex: a dequeue() that has just found the queue running is
+    // then either not past its check or already waiting for the notify.
+    std::lock_guard lock(_mutex);
+    _stopped.store(true, std::memory_order_release);
+  }
   _cv.notify_all();
 }
 

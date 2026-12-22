@@ -21,6 +21,13 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **Stopping or destroying a cache could occasionally hang when the
+  optimization engine is enabled.** `Cache::stop()` and the destructor waited
+  forever for an optimization thread that missed the stop signal because it
+  was just going idle, most likely when the cache was stopped shortly after
+  it was started. In the same way, a thread could stay paused after the engine
+  was resumed. Caches without the optimization engine (the default) were not
+  affected.
 - **Processes that started at the same moment on a cache file that did not
   exist yet could lose the first entries written.** The process that created
   the file reset the volume even when another one had already initialized it

@@ -4,8 +4,11 @@
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
+#include <functional>
+#include <future>
 #include <latch>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "optimization/work_queue.hpp"
@@ -33,6 +36,36 @@ OptimizationConfig default_config() {
   config.max_memory_bytes = 1_MB;
   return config;
 }
+
+#ifdef CYCLONE_TEST_SEAMS
+// Holds a waiter between its check and its wait until `wake` (run on another
+// thread) has returned.  A wake that takes the waiter's mutex cannot return
+// there, so the hold also ends after a short time.
+class WakeBetweenCheckAndWait {
+ public:
+  explicit WakeBetweenCheckAndWait(std::function<void()> wake)
+      : _waker([this, wake = std::move(wake)] {
+          _held.wait();
+          wake();
+          _woken.store(true);
+        }) {}
+  ~WakeBetweenCheckAndWait() { _waker.join(); }
+
+  const std::function<void()> hook = [this] {
+    _held.count_down();
+    const auto end =
+        std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
+    while (!_woken.load() && std::chrono::steady_clock::now() < end) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+  };
+
+ private:
+  std::latch _held{1};
+  std::atomic<bool> _woken{false};
+  std::thread _waker;
+};
+#endif
 
 }  // namespace
 
@@ -344,6 +377,25 @@ TEST_CASE("WorkQueue stop unblocks dequeue",
   consumer.join();
   REQUIRE(returned.load());
 }
+
+#ifdef CYCLONE_TEST_SEAMS
+TEST_CASE("WorkQueue stop wakes a dequeue that is about to wait",
+          "[queue][optimization][concurrent][regression]") {
+  WorkQueue queue(default_config());
+  WakeBetweenCheckAndWait race([&] { queue.stop(); });
+  WorkQueue::s_before_wait_hook_for_test = &race.hook;
+
+  auto consumer = std::async(std::launch::async,
+                             [&] { return queue.dequeue().has_value(); });
+  const bool woken =
+      consumer.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+  if (!woken) {
+    queue.stop();  // Notifies again, so a failure does not hang the test.
+  }
+  CHECK(woken);
+  CHECK_FALSE(consumer.get());
+}
+#endif
 
 TEST_CASE("WorkQueue memory tracking", "[queue][optimization]") {
   OptimizationConfig config = default_config();

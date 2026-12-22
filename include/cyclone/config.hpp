@@ -882,8 +882,10 @@ struct VolumeConfig {
   // never creates a volume and never resets one, at any start(): it fails with
   // InvalidConfiguration if the process mode, the eviction mode or the layout
   // of the file is not this cache's, and with IncompatibleVersion if the file
-  // has another format number.  A volume created with an explicit stripe_size
-  // needs the same stripe_size here.  The file is chosen by add_volume().
+  // has another format number.  It can still start a single stripe with an
+  // empty directory when that directory is damaged, as every open does.  A
+  // volume created with an explicit stripe_size needs the same stripe_size
+  // here.  The file is chosen by add_volume().
   size_t size = 0;
 
   // Which tier this volume serves.  kDefault volumes participate in the

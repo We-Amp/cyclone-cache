@@ -96,8 +96,17 @@ class AdaptiveThreadPool {
   // end never appears to exceed its start.
   ThreadPoolStats stats() const;
 
+#ifdef CYCLONE_TEST_SEAMS
+  // TEST-SEAM BUILDS ONLY.  When set, called once by the next worker that has
+  // found the pool paused, before it waits and with the pause mutex held.
+  static inline std::atomic<const std::function<void()> *>
+      s_before_wait_hook_for_test{nullptr};
+#endif
+
  private:
   void worker_loop(uint64_t generation);
+  // Block until resume() or request_stop().
+  void wait_while_paused();
   // Spawn a new worker thread and count it as live.  Requires: _workers_mutex
   // must be held by caller.
   void spawn_worker();
