@@ -21,6 +21,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <new>
 #include <string>
@@ -1317,7 +1318,11 @@ TEST_CASE("The automatic limit follows what initialization writes",
   using std::chrono::milliseconds;
   CHECK(Volume::automatic_open_wait(0) == 30s);
   CHECK(Volume::automatic_open_wait(25'000'000) == 31s);
-  CHECK(Volume::automatic_open_wait(uint64_t{25'000'000} * 3600) == 3630s);
+  CHECK(Volume::automatic_open_wait(uint64_t{25'000'000} * 269) == 299s);
+  // Never more than five minutes, whatever the sizes say.
+  CHECK(Volume::automatic_open_wait(uint64_t{25'000'000} * 271) == 300s);
+  CHECK(Volume::automatic_open_wait(std::numeric_limits<uint64_t>::max()) ==
+        300s);
 
   constexpr size_t kGiB = size_t{1024} * kMB;
   MultiProcessConfig shared;

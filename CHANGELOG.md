@@ -36,9 +36,10 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   it: `start()` fails with `InvalidConfiguration` (C API:
   `CYCLONE_INVALID_ARGUMENT`) and prints the reason. Before, an eviction-mode
   or layout mismatch reset the file when no other process held it, and was
-  refused with `ResetRefusedLivePeer` otherwise. An open with a size now checks the recorded process mode too: on
-  a mismatch it is refused with `ResetRefusedLivePeer` while another process
-  holds the file, and resets the file otherwise.
+  refused with `ResetRefusedLivePeer` otherwise. An open with a size now
+  checks the recorded process mode too: on a mismatch it is refused with
+  `ResetRefusedLivePeer` while another process holds the file, and resets the
+  file otherwise.
 - **A process that opened a cache without a size could overwrite part of the
   entries of the cache's owner when only their stripe sizes differed.** Two
   stripe sizes can give the same number of stripes, and only the number was
@@ -748,8 +749,10 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   prints the reason; the volume is not touched, and another `start()` can
   succeed. The limit covers all volumes together. By default it is 30 seconds
   plus the time to write what initialization writes at 25 MB/s (30.5 s for a
-  1 GiB cache); `CacheConfig::open_wait_limit` sets another one. C callers
-  get the default.
+  1 GiB cache on Linux), and at most 5 minutes;
+  `CacheConfig::open_wait_limit` sets another one. C callers get the default.
+  On Windows a new file is written out in full, so the first start of several
+  processes on a very large cache on a slow disk can need a higher limit.
 - **Cache file format 10: every cache starts empty once after the
   upgrade.** Each stripe's directory is now sized from the stripe instead of
   being fixed at 16,384 buckets (65,536 entries): one bucket of four entries

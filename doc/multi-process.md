@@ -801,9 +801,9 @@ after the other, and the first one initializes it. After the limit `start()`
 fails with `Timeout` and prints the limit and the reason on stderr; it never
 uses a volume without its turn. The limit is one for the whole `start()`, all
 volumes together. Set it with `CacheConfig::open_wait_limit` (C++ only; C callers
-get the default); the default, 0,
-is automatic: 30 seconds plus the time to write, at 25 MB/s, what
-initialization writes. That is the directories of all volumes, and on Windows
+get the default). The default, 0, is automatic: 30 seconds plus the time to
+write, at 25 MB/s, what initialization writes, and at most 5 minutes in all. A
+limit you set is not capped. What initialization writes is the directories of all volumes, and on Windows
 also the part of the file that is not there yet, because the C runtime fills it
 with zeros. An open without a size takes the volume from the header of the
 existing file, and has 30 seconds when that is not a volume it matches.
@@ -812,15 +812,21 @@ existing file, and has 30 seconds when that is not a volume it matches.
 |---|---|---|---|
 | 128 MiB | automatic / 128 MiB | 30.1 s / 30.0 s | 35 s |
 | 1 GiB | automatic / 128 MiB | 30.5 s / 30.2 s | 73 s |
-| 10 GiB | automatic / 128 MiB | 31.2 s / 32.3 s | 8 min |
-| 100 GiB | automatic / 128 MiB | 41.5 s / 53.0 s | 72 min |
-| 1 TiB | automatic / 128 MiB | 148 s / 266 s | 12 h |
+| 10 GiB | automatic / 128 MiB | 31.2 s / 32.3 s | 5 min |
+| 100 GiB | automatic / 128 MiB | 41.5 s / 53.0 s | 5 min |
+| 1 TiB | automatic / 128 MiB | 148 s / 266 s | 5 min |
 
 These are for multi-process mode; a single-process cache writes about a quarter
 of the directory bytes.
 
-Raise it when a new cache of this size takes longer to initialize on your disk
-and several processes start together. Lower it when a start must not take long,
+**The first start on a very large new file on a slow Windows disk can need an
+explicit limit.** The whole file is written then: at 100 MB/s, 100 GiB take 18
+minutes, and processes that start together with the first one give up after 5.
+Set a limit above the time your disk needs, or let one process start first and
+the others when it is running. The same holds for any disk that needs longer
+than the automatic limit.
+
+Lower it when a start must not take long,
 for example under a service manager with its own time limit. After a `Timeout`
 it is worth starting again: by then the other process may be done.
 

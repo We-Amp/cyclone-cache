@@ -600,11 +600,13 @@ struct CacheConfig {
   // on a new cache.
   //
   // 0 (default) = automatic: 30 seconds, plus the time to write what
-  // initialization writes at 25 MB/s.  That is the directories of all volumes,
-  // and on Windows also the whole file, whose new part is filled with zeros.
-  // Raise it for a disk slower than that; lower it when a start must not take
-  // long, for example under a service manager with its own time limit.  A
-  // Timeout is worth another start(): by then the other process may be done.
+  // initialization writes at 25 MB/s, and at most 5 minutes in all.  That is
+  // the directories of all volumes, and on Windows also the whole file, whose
+  // new part is filled with zeros.  So the first start on a very large new file
+  // on a slow Windows disk can take longer than the automatic limit: set a
+  // limit here then.  One set here is not capped.  Lower it when a start must
+  // not take long, for example under a service manager with its own time limit.
+  // A Timeout is worth another start(): by then the other process may be done.
   std::chrono::milliseconds open_wait_limit{0};
 
   // Unlink superseded alternates on write (default ON); propagated to every

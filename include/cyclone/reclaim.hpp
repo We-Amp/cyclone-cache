@@ -68,6 +68,9 @@ struct ReclaimOptions {
   std::vector<std::string> extra_base_stems;
 };
 
+// Give `dir` the way the volumes are configured (the same path to their
+// directory, not another link to it): it is compared with theirs as written.
+//
 // Removes old cache files from `dir`: a file whose name has the base name of
 // a live set volume in `dir` (or one of extra_base_stems) and is of another
 // format, the legacy file at a volume's configured path, and with

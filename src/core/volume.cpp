@@ -2879,9 +2879,10 @@ uint64_t Volume::initialization_bytes() const {
 
 std::chrono::milliseconds Volume::automatic_open_wait(
     uint64_t initialization_bytes) {
-  return kInitWaitBase +
-         std::chrono::milliseconds(initialization_bytes /
-                                   (kInitBytesPerSecond / 1000));
+  const std::chrono::milliseconds wait =
+      kInitWaitBase + std::chrono::milliseconds(initialization_bytes /
+                                                (kInitBytesPerSecond / 1000));
+  return std::min<std::chrono::milliseconds>(wait, kLongestAutomaticOpenWait);
 }
 
 std::expected<void, CacheError> Volume::open() {

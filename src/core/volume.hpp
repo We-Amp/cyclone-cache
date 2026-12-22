@@ -1734,10 +1734,12 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // same volume (the init lock).  They hold it while they check the volume,
   // which takes about a millisecond, or initialize it, which takes as long as
   // the disk needs for what initialization_bytes() counts.  The automatic
-  // limit allows for that at a deliberately slow rate, plus a fixed part.
+  // limit allows for that at a deliberately slow rate, plus a fixed part, up to
+  // a maximum: a start has to end in a reasonable time, whatever the sizes say.
   // After it, open() fails with CacheError::Timeout.
   static constexpr std::chrono::seconds kInitWaitBase{30};
   static constexpr uint64_t kInitBytesPerSecond = 25'000'000;
+  static constexpr std::chrono::minutes kLongestAutomaticOpenWait{5};
   [[nodiscard]] static std::chrono::milliseconds automatic_open_wait(
       uint64_t initialization_bytes);
   // What a process that initializes this volume has to write: every stripe's
