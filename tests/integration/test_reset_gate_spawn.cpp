@@ -49,6 +49,10 @@
 #include "support/spawned_peer.hpp"
 #include "support/temp_cache.hpp"
 
+#ifdef _WIN32
+#include <winioctl.h>  // FSCTL_SET_SPARSE; windows.h is in spawned_peer.hpp
+#endif
+
 using namespace cyclone;
 
 namespace {
@@ -56,6 +60,22 @@ namespace {
 constexpr std::chrono::milliseconds kDeadline{30000};
 constexpr size_t kVolSize = static_cast<size_t>(10) * 1024 * 1024;
 constexpr uint16_t kBadMajor = 0xFF;
+
+// Lets the file grow without using disk space.  POSIX files always can.
+void make_sparse([[maybe_unused]] const std::string& path) {
+#ifdef _WIN32
+  const HANDLE file = CreateFileW(
+      std::filesystem::path(path).c_str(), GENERIC_READ | GENERIC_WRITE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  REQUIRE(file != INVALID_HANDLE_VALUE);
+  DWORD returned = 0;
+  const BOOL sparse = DeviceIoControl(file, FSCTL_SET_SPARSE, nullptr, 0,
+                                      nullptr, 0, &returned, nullptr);
+  CloseHandle(file);
+  REQUIRE(sparse);
+#endif
+}
 
 // REQUIRE, never SKIP: a missing helper exe must be a red test, not silently
 // reduced coverage that still looks green.
@@ -720,9 +740,15 @@ TEST_CASE("reset gate: an unsized opener has the owner's layout or is refused",
   // size.  The expected answer comes from the layouts themselves.
   constexpr size_t kMiB = size_t{1024} * 1024;
   const bool multi_process = GENERATE(true, false);
+#ifdef _WIN32
+  // Creating a volume writes the whole file here, so the many volumes of this
+  // test stay small.  The two cases before and after it use 2100 MiB ones.
+  const size_t size = GENERATE(size_t{64}, size_t{130}, size_t{300}) * kMiB;
+#else
   const size_t size = GENERATE(size_t{64}, size_t{130}, size_t{300},
                                size_t{2049}, size_t{2100}, size_t{2305}) *
                       kMiB;
+#endif
   const std::vector<size_t> stripe_sizes = {
       0, 128 * kMiB, 129 * kMiB, 128 * kMiB + 4096, 144 * kMiB, 256 * kMiB};
   // Stripe count, stripe size and what is added to the last stripe.
@@ -799,7 +825,8 @@ TEST_CASE(
     REQUIRE((*owner)->start().has_value());
     file = (*owner)->volume_files()[0].file_path;
   }
-  std::filesystem::resize_file(file, kClaimed);  // sparse
+  make_sparse(file);
+  std::filesystem::resize_file(file, kClaimed);
   {
     std::fstream f(file, std::ios::in | std::ios::out | std::ios::binary);
     f.seekp(offsetof(VolumeHeader, volume_size));
