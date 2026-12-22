@@ -42,8 +42,9 @@ Cyclone is the storage layer of the PageSpeed optimizer
 - **Worker** uses the C++ API directly (`cyclone::` namespace)
 - **PageSpeedCache** (`lib/cache/cache.h`) wraps Cyclone with alternate metadata
   encoding, capability mask selection, and content-type-aware freshness
-- Cache keys are SHA-256 over a key namespace, scheme, host and URL
-  (`PageSpeedCache::ComposeKeyPreNormalized`), with multiple alternates per key
+- Cache keys are SHA-256 over a key namespace, scheme, host and URL, plus the
+  site and option context when set (`PageSpeedCache::ComposeKeyPreNormalized`,
+  `ComposeSiteKeyPreNormalized`), with multiple alternates per key
 - Cross-process sharing requires `enable_mmap_directory = true` on both processes
 
 ### Testing Cyclone Integration
@@ -132,11 +133,11 @@ need `VCPKG_ROOT`; the `*-zig` presets disable tests/examples/benchmarks.
 CI runs on GitHub-hosted runners only: a build-and-test matrix
 (`ubuntu-latest`, `windows-latest`, `macos-latest`) that configures with
 `cmake -B build -DCMAKE_BUILD_TYPE=Release -DCYCLONE_USE_BUNDLED_SHA256=ON`,
-builds, and runs the tests with `ctest -j`, plus an OpenSSL-backend build, a
-public-hygiene check and an Apache RAT license-audit job
-(`bash tools/ci/rat.sh`). The bundled-SHA256 build is hermetic: no OpenSSL or
-vcpkg dependency. The reference local build, with the LLVM 20 toolchain the
-project pins:
+builds, and runs the tests with `ctest` (in parallel on Linux and Windows, one
+at a time on macOS), plus an OpenSSL-backend build, a public-hygiene check and
+an Apache RAT license-audit job (`bash tools/ci/rat.sh`). The bundled-SHA256
+build is hermetic: no OpenSSL or vcpkg dependency. The reference local build,
+with the LLVM 20 toolchain the project pins:
 
 ```bash
 cmake -B build -DCMAKE_BUILD_TYPE=Release \
@@ -146,9 +147,9 @@ cmake --build build -j$(nproc)
 (cd build && ./cyclone-tests)
 ```
 
-`ctest --test-dir build -j --output-on-failure` runs the same tests in
-parallel, as CI does: each test process uses its own private temp directory,
-and cases tagged `[serial]` are registered with `RUN_SERIAL`.
+`ctest --test-dir build -j "$(nproc)" --output-on-failure` runs the same tests
+in parallel, as CI does on Linux: each test process uses its own private temp
+directory, and cases tagged `[serial]` are registered with `RUN_SERIAL`.
 
 ## Linting (required gate — match exactly)
 
@@ -187,14 +188,18 @@ clang-tidy (needs `build/compile_commands.json`, emitted by
 
 ```bash
 cmake -B build -DCMAKE_CXX_COMPILER=clang++-20 -DCYCLONE_USE_BUNDLED_SHA256=ON
-run-clang-tidy-20 -p build "$PWD/(src|include/cyclone|tests|benchmarks)/.*\.(cpp|cc)$"
+run-clang-tidy-20 -p build \
+  -header-filter="$PWD/(src|include/cyclone|tests|benchmarks)/.*\.(h|hpp)$" \
+  "$PWD/(src|include/cyclone|tests|benchmarks)/.*\.(cpp|cc)$"
 ```
 
 Run it from the repository root. The regex is matched against the absolute
 paths CMake writes into `compile_commands.json`; the `$PWD/` prefix selects this
 repo's own sources whatever the checkout directory is called and leaves out
-fetched dependencies under `build/_deps/`. Lint is a pure CMake build — no
-Bazel involved.
+fetched dependencies under `build/_deps/`. `-header-filter` does the same for
+headers: the default in `.clang-tidy` only matches a checkout directory named
+`cyclone`. `$PWD` is read as a regex, so use a path without characters such as
+`+` or parentheses. Lint is a pure CMake build — no Bazel involved.
 
 ## Project Structure
 
