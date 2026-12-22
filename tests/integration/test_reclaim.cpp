@@ -632,7 +632,7 @@ struct SeamReset {
     Volume::s_reclaim_hook_for_test.store(nullptr);
     Volume::s_reclaim_fs_magic_for_test.store(0);
     Volume::s_shared_lock_failures_for_test.store(0);
-    Volume::s_init_lock_wait_ms_for_test.store(0);
+    Volume::s_reclaim_dir_hook_for_test.store(nullptr);
   }
 };
 
@@ -749,6 +749,43 @@ TEST_CASE("Nothing is removed from a directory that is not the live cache's",
   write_volume_file(older_name(base));
   CHECK(reclaim(used) == 1);
   CHECK(exists(live_name(base)));
+}
+
+TEST_CASE("The live cache's directory is known by its path as well",
+          "[reclaim][guard]") {
+  // The path names another directory when the pass opens it and the cache's
+  // own again right after.  The cache is still expected there, so its volume
+  // has to be found, whatever extra base names the caller gives.
+  const SeamReset reset;
+  TempCacheDir dir;
+  static fs::path root;
+  root = dir.dir();
+  REQUIRE(fs::create_directory(root / "cache"));
+  const std::string base = (root / "cache" / "cyclone.dat").string();
+  auto cache = started_cache(base);
+  fs::rename(root / "cache", root / "own");
+  REQUIRE(fs::create_directory(root / "cache"));
+  write_volume_file(older_name(base));
+  Volume::s_reclaim_dir_hook_for_test.store(+[] {
+    fs::rename(root / "cache", root / "other");
+    fs::rename(root / "own", root / "cache");
+  });
+  ReclaimOptions options = with_orphans(0s);
+  options.extra_base_stems = {"cyclone.dat"};
+  // Written another way than the volume's path.
+  const std::string where =
+      GENERATE(std::string("cache"), std::string("cache/"),
+               std::string("./cache/../cache"));
+  CAPTURE(where);
+  CHECK(reclaim_cache_files((root / where).string(),
+                            live_set({cache.get()}, true), options)
+            .empty());
+  CHECK(Volume::s_reclaim_dir_hook_for_test.load() == nullptr);
+  CHECK(exists(older_name((root / "other" / "cyclone.dat").string())));
+  // A live cache elsewhere does not stand in the way of extra base names.
+  CHECK(reclaim_cache_files((root / "other").string(),
+                            live_set({cache.get()}, true), options)
+            .size() == 1);
 }
 
 TEST_CASE("A volume whose file is gone from the directory lends no names",

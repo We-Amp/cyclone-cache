@@ -1759,6 +1759,9 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // checks (false) and again just before the unlink (true).
   static inline std::atomic<void (*)(bool before_unlink, const char *name)>
       s_reclaim_hook_for_test{nullptr};
+  // Called once (and cleared) by the next reclaim_directory() that has opened
+  // its directory and has not looked at the live set yet.
+  static inline std::atomic<void (*)()> s_reclaim_dir_hook_for_test{nullptr};
   // Nonzero: reclaim_directory() takes this as the directory's filesystem
   // type (a statfs f_type magic) instead of asking the kernel.
   static inline std::atomic<uint64_t> s_reclaim_fs_magic_for_test{0};

@@ -90,9 +90,8 @@ struct ReclaimOptions {
 //   - no process has it open: POSIX takes the volume's init lock and its
 //     lifetime lock exclusively, without waiting; Windows opens it with no
 //     sharing;
-//   - it still is a plain file (never a symbolic link or reparse point) with
-//   one
-//     link, owned by the owner of the volume whose base name it has
+//   - it still is a plain file with one link (never a symbolic link or reparse
+//     point), owned by the owner of the volume whose base name it has
 //     (VolumeConfig::owner, else this process's user), or by root with a
 //     valid volume header when this process is root (Windows: this process's
 //     user, or Administrators or SYSTEM with a valid volume header when

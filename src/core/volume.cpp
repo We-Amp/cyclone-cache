@@ -2392,6 +2392,23 @@ std::optional<uint64_t> reclaim_file(int dir_fd,
 
 #endif  // POSIX
 
+// Whether two paths are the same as written, once both are absolute, without
+// "." and ".." and without a final separator.  Looks at no file.
+bool same_path(const std::filesystem::path& a, const std::filesystem::path& b) {
+  const auto plain = [](const std::filesystem::path& p) {
+    std::filesystem::path n = std::filesystem::absolute(p).lexically_normal();
+    return n.has_filename() ? n : n.parent_path();
+  };
+#ifdef _WIN32
+  const std::wstring x = plain(a).wstring();
+  const std::wstring y = plain(b).wstring();
+  return CompareStringOrdinal(x.c_str(), static_cast<int>(x.size()), y.c_str(),
+                              static_cast<int>(y.size()), TRUE) == CSTR_EQUAL;
+#else
+  return plain(a) == plain(b);
+#endif
+}
+
 }  // namespace
 
 std::vector<ReclaimedFile> reclaim_directory(
@@ -2410,6 +2427,9 @@ std::vector<ReclaimedFile> reclaim_directory(
     const bool local = reclaim_directory_is_local(dir_handle.path);
     const uint32_t self = 0;  // users are compared by SID, on the handle
     const auto in_dir = [&](const fs::path& parent) {
+      if (same_path(parent, dir_path)) {
+        return true;
+      }
       std::error_code ec;
       return fs::equivalent(parent, dir_path, ec) && !ec;
     };
@@ -2428,6 +2448,9 @@ std::vector<ReclaimedFile> reclaim_directory(
     const bool local = reclaim_directory_is_local(dir_fd.fd);
     const uint32_t self = ::geteuid();
     const auto in_dir = [&](const fs::path& parent) {
+      if (same_path(parent, dir_path)) {
+        return true;
+      }
       struct stat st{};
       return ::stat(parent.c_str(), &st) == 0 && st.st_dev == dir_st.st_dev &&
              st.st_ino == dir_st.st_ino;
@@ -2448,6 +2471,13 @@ std::vector<ReclaimedFile> reclaim_directory(
                    dir.c_str());
       return removed;
     }
+
+#ifdef CYCLONE_TEST_SEAMS
+    if (auto* const hook =
+            Volume::s_reclaim_dir_hook_for_test.exchange(nullptr)) {
+      hook();
+    }
+#endif
 
     ReclaimNames names;
 #ifdef _WIN32
