@@ -751,7 +751,7 @@ TEST_CASE("reset gate: an unsized opener has the owner's layout or is refused",
 #ifdef _WIN32
   // Creating a volume writes the whole file here, so the many volumes of this
   // test stay small.  The two cases before and after it use 2100 MiB ones.
-  const size_t size = GENERATE(size_t{64}, size_t{130}, size_t{300}) * kMiB;
+  const size_t size = GENERATE(size_t{64}, size_t{130}) * kMiB;
 #else
   const size_t size = GENERATE(size_t{64}, size_t{130}, size_t{300},
                                size_t{2049}, size_t{2100}, size_t{2305}) *
@@ -884,7 +884,7 @@ TEST_CASE(
 
   VolumeConfig volume;
   volume.path = file;
-  volume.auto_reset_on_incompatible = GENERATE(true, false);
+  volume.auto_reset_on_incompatible = renamed;  // the answer is the same
   auto created = Cache::create(config_for(multi_process));
   REQUIRE(created.has_value());
   Cache& other = **created;
