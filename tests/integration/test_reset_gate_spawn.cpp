@@ -26,6 +26,8 @@
 // timeout that exists: a blocking LockFileEx/fcntl bug must surface as a red
 // test in seconds, not a hung 45-minute job.
 
+#include <algorithm>
+#include <array>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <chrono>
@@ -47,6 +49,10 @@
 #include "support/spawned_peer.hpp"
 #include "support/temp_cache.hpp"
 
+#ifdef _WIN32
+#include <winioctl.h>  // FSCTL_SET_SPARSE; windows.h is in spawned_peer.hpp
+#endif
+
 using namespace cyclone;
 
 namespace {
@@ -54,6 +60,22 @@ namespace {
 constexpr std::chrono::milliseconds kDeadline{30000};
 constexpr size_t kVolSize = static_cast<size_t>(10) * 1024 * 1024;
 constexpr uint16_t kBadMajor = 0xFF;
+
+// Lets the file grow without using disk space.  POSIX files always can.
+void make_sparse([[maybe_unused]] const std::string& path) {
+#ifdef _WIN32
+  const HANDLE file = CreateFileW(
+      std::filesystem::path(path).c_str(), GENERIC_READ | GENERIC_WRITE,
+      FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+      OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  REQUIRE(file != INVALID_HANDLE_VALUE);
+  DWORD returned = 0;
+  const BOOL sparse = DeviceIoControl(file, FSCTL_SET_SPARSE, nullptr, 0,
+                                      nullptr, 0, &returned, nullptr);
+  CloseHandle(file);
+  REQUIRE(sparse);
+#endif
+}
 
 // REQUIRE, never SKIP: a missing helper exe must be a red test, not silently
 // reduced coverage that still looks green.
@@ -567,13 +589,21 @@ std::string file_bytes(const std::string& file) {
   return bytes;
 }
 
-void check_refused(Cache& cache) {
+void check_refused(Cache& cache,
+                   CacheError error = CacheError::InvalidConfiguration) {
   // Twice: a refused open must not turn the next one into a sized one.
   for (int attempt = 0; attempt < 2; ++attempt) {
     const auto started = cache.start();
     REQUIRE_FALSE(started.has_value());
-    CHECK(started.error() == CacheError::InvalidConfiguration);
+    CHECK(started.error() == error);
   }
+}
+
+void set_format(const std::string& file, uint16_t major) {
+  std::fstream f(file, std::ios::in | std::ios::out | std::ios::binary);
+  f.seekp(offsetof(VolumeHeader, format_version_major));
+  f.write(reinterpret_cast<const char*>(&major), sizeof(major));
+  REQUIRE(f.good());
 }
 
 }  // namespace
@@ -668,57 +698,437 @@ TEST_CASE(
 }
 
 TEST_CASE(
-    "reset gate: an unsized single-process opener resets a volume that "
-    "differs only in its retention chunk count",
-    "[reset-gate-spawn][open]") {
-  // The one mismatch that does not refuse an unsized opener for good: both
-  // are single-process and retaining, and only the stripe size, which the
-  // opener does not know, differs.  Such a volume keeps no entries over a
-  // restart, so an idle one has nothing to lose; a live one is protected by
-  // the gate.
+    "reset gate: an unsized opener with another stripe size is refused even "
+    "when the stripe count is the same",
+    "[reset-gate-spawn][multiprocess][open]") {
+  const bool multi_process = GENERATE(true, false);
+  CAPTURE(multi_process);
   TempCacheDir tmp;
   const std::string path = tmp.path();
-  CacheConfig config = config_for(false);
-  config.wrap_retention = true;
-  const auto chunk_count = [](const std::string& file) {
-    std::ifstream f(file, std::ios::in | std::ios::binary);
-    f.seekg(offsetof(VolumeHeader, retain_chunks));
-    uint16_t chunks = 0;
-    f.read(reinterpret_cast<char*>(&chunks), sizeof(chunks));
-    REQUIRE(f.good());
-    return chunks;
-  };
-
-  auto created = Cache::create(config);
-  REQUIRE(created.has_value());
-  Cache& owner = **created;
+  constexpr int kKeys = 4000;
+  const auto key = [](int i) { return "key-" + std::to_string(i); };
+  // 16 stripes of 128 MiB; automatic stripes would be 16 larger ones.
   VolumeConfig volume;
   volume.path = path;
-  volume.size = size_t{256} * 1024 * 1024;
+  volume.size = size_t{2100} * 1024 * 1024;
   volume.stripe_size = size_t{128} * 1024 * 1024;
+  auto created = Cache::create(config_for(multi_process));
+  REQUIRE(created.has_value());
+  Cache& owner = **created;
   REQUIRE(owner.add_volume(volume).has_value());
   REQUIRE(owner.start().has_value());
-  put(owner, "key");
-  const std::string file = owner.volume_files()[0].file_path;
+  REQUIRE(owner.stats().stripe_count == 16);
+  for (int i = 0; i < kKeys; ++i) {
+    put(owner, key(i));
+  }
 
-  auto other = make_cache(config, path, 0);
+  auto other = make_cache(config_for(multi_process), path, 0);
+  check_refused(*other);
+  int found = 0;
+  for (int i = 0; i < kKeys; ++i) {
+    found += has(owner, key(i)) ? 1 : 0;
+  }
+  CHECK(found == kKeys);
+
+  // With the owner's stripe size it attaches.
+  volume.size = 0;
+  auto peer = Cache::create(config_for(multi_process));
+  REQUIRE(peer.has_value());
+  REQUIRE((*peer)->add_volume(volume).has_value());
+  REQUIRE((*peer)->start().has_value());
+  CHECK((*peer)->stats().stripe_bytes == owner.stats().stripe_bytes);
+  if (multi_process) {
+    CHECK(has(**peer, key(1)));
+  }
+}
+
+TEST_CASE("reset gate: an unsized opener has the owner's layout or is refused",
+          "[reset-gate-spawn][multiprocess][open]") {
+  // Every pair of an owner's size and stripe size and an opener's stripe
+  // size.  The expected answer comes from the layouts themselves.
+  constexpr size_t kMiB = size_t{1024} * 1024;
+  const bool multi_process = GENERATE(true, false);
+#ifdef _WIN32
+  // Creating a volume writes the whole file here, so this test keeps to one
+  // small size.  The two cases before and after it use 2100 MiB volumes, and
+  // the layout arithmetic does not depend on the platform.
+  const size_t size = size_t{130} * kMiB;
+#else
+  const size_t size = GENERATE(size_t{64}, size_t{130}, size_t{300},
+                               size_t{2049}, size_t{2100}, size_t{2305}) *
+                      kMiB;
+#endif
+  const std::vector<size_t> stripe_sizes = {
+      0, 128 * kMiB, 129 * kMiB, 128 * kMiB + 4096, 144 * kMiB, 256 * kMiB};
+  // Stripe count, stripe size and what is added to the last stripe.
+  const auto layout = [&](size_t stripe_size) {
+    const size_t usable = size - VolumeHeader::kSize;
+    if (stripe_size == 0) {
+      const size_t count = std::clamp<size_t>(
+          (usable + 16 * kMiB) / (32 * kMiB), size_t{1}, size_t{16});
+      const size_t each = usable / count / 4096 * 4096;
+      return std::array<size_t, 3>{count, each, usable - (each * count)};
+    }
+    if (usable < stripe_size) {
+      return std::array<size_t, 3>{1, usable, 0};
+    }
+    return std::array<size_t, 3>{usable / stripe_size, stripe_size, 0};
+  };
+  int attached = 0;
+  int refused = 0;
+  for (const size_t owners : stripe_sizes) {
+    TempCacheDir tmp;
+    VolumeConfig volume;
+    volume.path = tmp.path();
+    volume.size = size;
+    volume.stripe_size = owners;
+    auto owner = Cache::create(config_for(multi_process));
+    REQUIRE(owner.has_value());
+    REQUIRE((*owner)->add_volume(volume).has_value());
+    REQUIRE((*owner)->start().has_value());
+    put(**owner, "key");
+    for (const size_t openers : stripe_sizes) {
+      CAPTURE(multi_process, size, owners, openers);
+      volume.size = 0;
+      volume.stripe_size = openers;
+      auto opener = Cache::create(config_for(multi_process));
+      REQUIRE(opener.has_value());
+      REQUIRE((*opener)->add_volume(volume).has_value());
+      const auto started = (*opener)->start();
+      CHECK(started.has_value() == (layout(owners) == layout(openers)));
+      if (started.has_value()) {
+        ++attached;
+        CHECK((*opener)->stats().stripe_bytes ==
+              (*owner)->stats().stripe_bytes);
+      } else {
+        ++refused;
+        CHECK(started.error() == CacheError::InvalidConfiguration);
+      }
+      CHECK(has(**owner, "key"));
+    }
+  }
+  CHECK(attached >= static_cast<int>(stripe_sizes.size()));
+  if (size > 300 * kMiB) {
+    CHECK(refused > 0);
+  }
+}
+
+TEST_CASE(
+    "reset gate: a header that claims another size is refused before anything "
+    "is sized from it",
+    "[reset-gate-spawn][multiprocess][open]") {
+  const bool multi_process = GENERATE(true, false);
+  const size_t stripe_size = GENERATE(size_t{0}, size_t{128} * 1024 * 1024);
+  CAPTURE(multi_process, stripe_size);
+  constexpr uint64_t kClaimed = uint64_t{1} << 40;
+  TempCacheDir tmp;
+  VolumeConfig volume;
+  volume.path = tmp.path();
+  volume.size = size_t{300} * 1024 * 1024;
+  volume.stripe_size = stripe_size;
+  std::string file;
+  {
+    auto owner = Cache::create(config_for(multi_process));
+    REQUIRE(owner.has_value());
+    REQUIRE((*owner)->add_volume(volume).has_value());
+    REQUIRE((*owner)->start().has_value());
+    file = (*owner)->volume_files()[0].file_path;
+  }
+  make_sparse(file);
+  std::filesystem::resize_file(file, kClaimed);
+  {
+    std::fstream f(file, std::ios::in | std::ios::out | std::ios::binary);
+    f.seekp(offsetof(VolumeHeader, volume_size));
+    f.write(reinterpret_cast<const char*>(&kClaimed), sizeof(kClaimed));
+    REQUIRE(f.good());
+  }
+  volume.path = file;
+  volume.size = 0;
+  Volume opener(volume, config_for(multi_process).multi_process_config);
+  CHECK(opener.initialization_bytes() == 0);
+  const auto opened = opener.open();
+  REQUIRE_FALSE(opened.has_value());
+  CHECK(opened.error() == CacheError::InvalidConfiguration);
+  CHECK(opener.capacity() == 0);
+  CHECK(std::filesystem::file_size(file) == kClaimed);
+}
+
+TEST_CASE(
+    "reset gate: an unsized opener leaves a volume of another format as it is",
+    "[reset-gate-spawn][multiprocess][open]") {
+  constexpr uint16_t kMajor = VolumeHeader::kFormatVersionMajor;
+  const bool multi_process = GENERATE(true, false);
+  const uint16_t major =
+      GENERATE(uint16_t{1}, uint16_t{kMajor - 1}, uint16_t{kMajor + 1});
+  const bool renamed = GENERATE(false, true);
+  const bool held = GENERATE(false, true);
+  CAPTURE(multi_process, major, renamed, held);
+  TempCacheDir tmp;
+  auto owner = make_cache(config_for(multi_process), tmp.path(), kVolSize);
+  REQUIRE(owner->start().has_value());
+  put(*owner, "key");
+  std::string file = owner->volume_files()[0].file_path;
+  owner->stop();
+  if (renamed) {
+    const std::string name = tmp.path("renamed.dat");
+    std::filesystem::rename(file, name);
+    file = name;
+  }
+  std::unique_ptr<Cache> holder;
+  if (held) {
+    holder = make_cache(config_for(multi_process), file, 0);
+    REQUIRE(holder->start().has_value());
+    put(*holder, "key");
+  }
+  set_format(file, major);
+  const std::string before = held ? std::string() : file_bytes(file);
+
+  VolumeConfig volume;
+  volume.path = file;
+  volume.auto_reset_on_incompatible = renamed;  // the answer is the same
+  auto created = Cache::create(config_for(multi_process));
+  REQUIRE(created.has_value());
+  Cache& other = **created;
+  REQUIRE(other.add_volume(volume).has_value());
+  check_refused(other, CacheError::IncompatibleVersion);
+  if (held) {
+    CHECK(has(*holder, "key"));
+    return;
+  }
+  CHECK((file_bytes(file) == before));
+  // The format is looked at first: another one may keep its size elsewhere.
+  {
+    std::fstream f(file, std::ios::in | std::ios::out | std::ios::binary);
+    f.seekp(offsetof(VolumeHeader, volume_size));
+    f.write(std::string(8, '\0').data(), 8);
+    REQUIRE(f.good());
+  }
+  check_refused(other, CacheError::IncompatibleVersion);
+  if (!renamed) {
+    // The owner still resets it, and then the same opener attaches.
+    REQUIRE(owner->start().has_value());
+    put(*owner, "new");
+    owner->stop();
+    REQUIRE(other.start().has_value());
+  }
+}
+
+TEST_CASE("reset gate: an unsized volume is unsized at every start",
+          "[reset-gate-spawn][multiprocess][open]") {
+  constexpr size_t kMiB = size_t{1024} * 1024;
+  constexpr uint16_t kMajor = VolumeHeader::kFormatVersionMajor;
+  const bool multi_process = GENERATE(true, false);
+  CAPTURE(multi_process);
+  TempCacheDir tmp;
+  auto owner = make_cache(config_for(multi_process), tmp.path(), kVolSize);
+  REQUIRE(owner->start().has_value());
+  put(*owner, "old");
+  const std::string file = owner->volume_files()[0].file_path;
+  owner->stop();
+  auto other = make_cache(config_for(multi_process), tmp.path(), 0);
   REQUIRE(other->volume_files()[0].file_path == file);
-  const auto refused = other->start();
-  REQUIRE_FALSE(refused.has_value());
-  CHECK(refused.error() == CacheError::ResetRefusedLivePeer);
-  CHECK(has(owner, "key"));
-
-  owner.stop();
-  const uint16_t before = chunk_count(file);
   REQUIRE(other->start().has_value());
-  CHECK(other->stats().resets_gate_verified == 1);
-  put(*other, "new");
-  CHECK(has(*other, "new"));
+  CHECK(other->total_capacity() == kVolSize);
   other->stop();
-  const uint16_t after = chunk_count(file);
-  CHECK(before != 0);
-  CHECK(after != 0);
-  CHECK(after != before);
+
+  SECTION("another format") {
+    set_format(file, kMajor - 1);
+    const std::string before = file_bytes(file);
+    check_refused(*other, CacheError::IncompatibleVersion);
+    CHECK((file_bytes(file) == before));
+    set_format(file, kMajor);
+    CHECK(other->start().has_value());
+  }
+  SECTION("no file") {
+    std::filesystem::remove(file);
+    check_refused(*other, CacheError::InvalidArgument);
+    CHECK_FALSE(std::filesystem::exists(file));
+    CHECK(other->total_capacity() == 0);
+  }
+  SECTION("a shorter file") {
+    std::filesystem::resize_file(file, kVolSize / 2);
+    const std::string before = file_bytes(file);
+    check_refused(*other, CacheError::Corrupted);
+    CHECK((file_bytes(file) == before));
+  }
+  SECTION("created again with another size or layout") {
+    std::filesystem::remove(file);
+    VolumeConfig volume;
+    volume.path = file;
+    const bool same_stripes = GENERATE(true, false);
+    CAPTURE(same_stripes);
+    volume.size = (same_stripes ? 64 : 130) * kMiB;
+    volume.stripe_size = same_stripes ? 0 : 128 * kMiB;
+    auto created = Cache::create(config_for(multi_process));
+    REQUIRE(created.has_value());
+    Cache& again = **created;
+    REQUIRE(again.add_volume(volume).has_value());
+    REQUIRE(again.volume_files()[0].file_path == file);
+    REQUIRE(again.start().has_value());
+    put(again, "new");
+    const auto stripes = again.stats();
+    if (!same_stripes) {
+      check_refused(*other);
+    } else if (multi_process) {
+      // Beside its owner.
+      REQUIRE(other->start().has_value());
+      CHECK(has(*other, "new"));
+      CHECK_FALSE(has(*other, "old"));
+      put(*other, "other");
+      CHECK(has(again, "other"));
+    } else {
+      again.stop();
+      REQUIRE(other->start().has_value());
+    }
+    if (same_stripes) {
+      CHECK(other->total_capacity() == volume.size);
+      CHECK(other->stats().stripe_count == stripes.stripe_count);
+      CHECK(other->stats().stripe_bytes == stripes.stripe_bytes);
+    }
+    if (again.is_running()) {
+      CHECK(has(again, "new"));
+    }
+    CHECK(std::filesystem::file_size(file) == volume.size);
+  }
+}
+
+TEST_CASE(
+    "reset gate: an unsized volume stays unsized when another volume fails "
+    "the start",
+    "[reset-gate-spawn][multiprocess][open]") {
+  const bool multi_process = GENERATE(true, false);
+  CAPTURE(multi_process);
+  TempCacheDir tmp;
+  std::array<std::string, 2> files;
+  for (size_t i = 0; i < files.size(); ++i) {
+    auto owner =
+        make_cache(config_for(multi_process),
+                   tmp.path("volume" + std::to_string(i) + ".dat"), kVolSize);
+    REQUIRE(owner->start().has_value());
+    files[i] = owner->volume_files()[0].file_path;
+  }
+  auto created = Cache::create(config_for(multi_process));
+  REQUIRE(created.has_value());
+  Cache& other = **created;
+  REQUIRE(other.add_volume(files[0], 0).has_value());
+  REQUIRE(other.add_volume(files[1], 0).has_value());
+  const std::string away = tmp.path("away.dat");
+  std::filesystem::rename(files[1], away);
+  check_refused(other, CacheError::InvalidArgument);
+
+  SECTION("another format") {
+    set_format(files[0], uint16_t{VolumeHeader::kFormatVersionMajor - 1});
+    const std::string before = file_bytes(files[0]);
+    check_refused(other, CacheError::IncompatibleVersion);
+    CHECK((file_bytes(files[0]) == before));
+  }
+  SECTION("no file") {
+    std::filesystem::remove(files[0]);
+    check_refused(other, CacheError::InvalidArgument);
+    CHECK_FALSE(std::filesystem::exists(files[0]));
+  }
+  SECTION("the other volume is back") {
+    std::filesystem::rename(away, files[1]);
+    REQUIRE(other.start().has_value());
+    CHECK(other.total_capacity() == 2 * kVolSize);
+  }
+}
+
+TEST_CASE("reset gate: after an upgrade an unsized opener finds the new file",
+          "[reset-gate-spawn][multiprocess][open]") {
+  TempCacheDir tmp;
+  const std::string path = tmp.path();
+  // An old volume under the configured name itself, and nothing else yet.
+  std::filesystem::rename(create_populated_volume(path, 1), path);
+  set_format(path, uint16_t{VolumeHeader::kFormatVersionMajor - 1});
+  const std::string before = file_bytes(path);
+  auto early = make_cache(mp_config(), path, 0);
+  check_refused(*early, CacheError::IncompatibleVersion);
+
+  auto owner = make_cache(mp_config(), path, kVolSize);
+  REQUIRE(owner->start().has_value());
+  put(*owner, "key");
+  const std::string file = owner->volume_files()[0].file_path;
+  REQUIRE(file != path);
+  // The old file is no candidate, not even as the newer one.
+  std::filesystem::last_write_time(
+      path, std::filesystem::last_write_time(file) + std::chrono::hours(1));
+  auto peer = make_cache(mp_config(), path, 0);
+  CHECK(peer->volume_files()[0].file_path == file);
+  REQUIRE(peer->start().has_value());
+  CHECK(has(*peer, "key"));
+  // The early one chose its file when the volume was added.
+  check_refused(*early, CacheError::IncompatibleVersion);
+  CHECK((file_bytes(path) == before));
+}
+
+TEST_CASE("reset gate: the layout check does not depend on the file's name",
+          "[reset-gate-spawn][multiprocess][open]") {
+  constexpr size_t kMiB = size_t{1024} * 1024;
+  TempCacheDir tmp;
+  VolumeConfig volume;
+  volume.path = tmp.path();
+  volume.size = 2100 * kMiB;
+  volume.stripe_size = 128 * kMiB;
+  std::string file;
+  const auto start = [](const VolumeConfig& config) {
+    auto cache = Cache::create(config_for(true));
+    REQUIRE(cache.has_value());
+    REQUIRE((*cache)->add_volume(config).has_value());
+    auto started = (*cache)->start();
+    return std::pair{std::move(*cache), started};
+  };
+  SECTION("configured with the name of another layout") {
+    // The name automatic stripes would give.
+    file = fingerprint_cache_path(tmp.path(), volume.size, 0,
+                                  /*mmap_directory=*/true);
+    volume.path = file;
+    const auto [owner, started] = start(volume);
+    REQUIRE(started.has_value());
+    put(*owner, "key");
+    // An opener with a size and that other layout does not attach either.
+    VolumeConfig sized = volume;
+    sized.stripe_size = 0;
+    const auto [peer, peer_started] = start(sized);
+    REQUIRE_FALSE(peer_started.has_value());
+    CHECK(peer_started.error() == CacheError::ResetRefusedLivePeer);
+    CHECK(has(*owner, "key"));
+  }
+  SECTION("renamed") {
+    std::string created;
+    {
+      const auto [owner, started] = start(volume);
+      REQUIRE(started.has_value());
+      put(*owner, "key");
+      created = owner->volume_files()[0].file_path;
+    }
+    file = tmp.path("renamed.dat");
+    std::filesystem::rename(created, file);
+  }
+  volume.path = file;
+  volume.size = 0;
+  volume.stripe_size = 0;
+  {
+    const auto [opener, started] = start(volume);
+    REQUIRE_FALSE(started.has_value());
+    CHECK(started.error() == CacheError::InvalidConfiguration);
+  }
+  volume.stripe_size = 128 * kMiB;
+  {
+    const auto [opener, started] = start(volume);
+    REQUIRE(started.has_value());
+    CHECK(has(*opener, "key"));
+  }
+  // A volume that does not say what its layout is.
+  {
+    std::fstream f(file, std::ios::in | std::ios::out | std::ios::binary);
+    f.seekp(offsetof(VolumeHeader, layout_fingerprint));
+    f.write(std::string(8, '\0').data(), 8);
+    REQUIRE(f.good());
+  }
+  const auto [opener, started] = start(volume);
+  REQUIRE_FALSE(started.has_value());
+  CHECK(started.error() == CacheError::InvalidConfiguration);
 }
 
 TEST_CASE(

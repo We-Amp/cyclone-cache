@@ -570,7 +570,7 @@ struct CacheConfig {
   // exclusively by this cache path.
   //
   // DEPRECATED in favour of reclaim_policy, which also removes the legacy
-  // un-fingerprinted file, runs on Windows and refuses network filesystems.
+  // un-fingerprinted file, runs on Windows and works on local filesystems only.
   // Kept with exactly its old behaviour; setting both is
   // CacheError::InvalidConfiguration at start().
   bool gc_superseded_on_start = false;
@@ -584,14 +584,30 @@ struct CacheConfig {
   // (VolumeConfig::owner, else this process's user; a root process also
   // removes a root-owned file with a valid volume header), and it starts
   // with a volume header (or, for the legacy name, is empty).  Directories
-  // on network or shared filesystems are skipped.  Failures are silent
-  // skips; start() never fails because of reclaim.  One line per removed
+  // on a filesystem that is not known to be local are skipped.  Failures are
+  // silent skips; start() never fails because of reclaim.  One line per removed
   // file goes to stderr; CacheStats::reclaimed_bytes counts the bytes.
   //
   // Enable it only for a directory used by this cache alone (or by caches
   // configured with the same sizes): another cache that uses the same base
   // name in the same directory loses its files while it is not running.
   ReclaimPolicy reclaim_policy = ReclaimPolicy::kOff;
+
+  // How long start() waits at most, for all volumes together, for other
+  // processes that are opening them; then it fails with CacheError::Timeout.
+  // Processes open a volume one after the other, and the first one
+  // initializes it, so the others need this long only when they start together
+  // on a new cache.
+  //
+  // 0 (default) = automatic: 30 seconds, plus the time to write what
+  // initialization writes at 25 MB/s, and at most 5 minutes in all.  That is
+  // the directories of all volumes, and on Windows also the whole file, whose
+  // new part is filled with zeros.  So the first start on a very large new file
+  // on a slow Windows disk can take longer than the automatic limit: set a
+  // limit here then.  One set here is not capped.  Lower it when a start must
+  // not take long, for example under a service manager with its own time limit.
+  // A Timeout is worth another start(): by then the other process may be done.
+  std::chrono::milliseconds open_wait_limit{0};
 
   // Unlink superseded alternates on write (default ON); propagated to every
   // volume added to this cache.  See VolumeConfig::unlink_superseded_alternates
@@ -827,6 +843,10 @@ struct CacheConfig {
     reclaim_policy = policy;
     return *this;
   }
+  CacheConfig &set_open_wait_limit(std::chrono::milliseconds limit) {
+    open_wait_limit = limit;
+    return *this;
+  }
   CacheConfig &set_wrap_retention(bool enable) {
     wrap_retention = enable;
     return *this;
@@ -859,9 +879,11 @@ struct CacheConfig {
 struct VolumeConfig {
   std::string path;
   // 0 = attach to an existing volume and take the size from it.  Such an open
-  // never creates a volume and never resets a valid one: if the process mode,
-  // the eviction mode or the layout of the file is not this cache's, start()
-  // fails with InvalidConfiguration.
+  // never creates a volume and never resets one, at any start(): it fails with
+  // InvalidConfiguration if the process mode, the eviction mode or the layout
+  // of the file is not this cache's, and with IncompatibleVersion if the file
+  // has another format number.  A volume created with an explicit stripe_size
+  // needs the same stripe_size here.  The file is chosen by add_volume().
   size_t size = 0;
 
   // Which tier this volume serves.  kDefault volumes participate in the
@@ -911,8 +933,7 @@ struct VolumeConfig {
   // Version compatibility behavior
   // If true (default): automatically reset/purge cache on version mismatch
   // If false: return IncompatibleVersion error instead
-  // (An open with size 0 never resets a valid volume of this format; see
-  // size.)
+  // (An open with size 0 never resets a volume; see size.)
   bool auto_reset_on_incompatible = true;
 
   // Unlink superseded alternates on write (default ON).  Re-recording an

@@ -3,13 +3,17 @@
 
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <cstddef>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <mutex>
 #include <random>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "core/directory.hpp"
 #include "core/document.hpp"
@@ -399,7 +403,101 @@ TEST_CASE("Unsized volume open attaches to an existing volume",
   config.size = 0;
   Volume attacher(config);
   REQUIRE(attacher.open().has_value());
-  CHECK(attacher.config().size == size);
+  CHECK(attacher.capacity() == size);
+  CHECK(attacher.config().size == 0);  // still a volume without a size
+}
+
+TEST_CASE("Unsized volume open takes the size from the volume header",
+          "[security][config][volume]") {
+  // The size decides the stripes and the memory for their directories, so it
+  // must not follow the length of the file.
+  const bool multi_process = GENERATE(false, true);
+  TempCacheDir tmp("unsized_longer_file");
+  CacheConfig cache_config;
+  cache_config.set_ram_cache_size(0);
+  if (multi_process) {
+    cache_config.set_multi_process(0, 1);
+  }
+  constexpr size_t kSize = size_t{64} * 1024 * 1024;
+  auto owner = Cache::create(cache_config);
+  REQUIRE(owner.has_value());
+  REQUIRE((*owner)->add_volume(tmp.path(), kSize).has_value());
+  const std::string file = (*owner)->volume_files().at(0).file_path;
+  REQUIRE((*owner)->start().has_value());
+  const uint64_t stripes = (*owner)->stats().stripe_count;
+  (*owner)->stop();
+  std::filesystem::resize_file(file, kSize * 16);
+
+  auto peer = Cache::create(cache_config);
+  REQUIRE(peer.has_value());
+  REQUIRE((*peer)->add_volume(tmp.path(), 0).has_value());
+  REQUIRE((*peer)->start().has_value());
+  CHECK((*peer)->stats().stripe_count == stripes);
+  CHECK((*peer)->stats().stripe_bytes == kSize - VolumeHeader::kSize);
+}
+
+TEST_CASE("Unsized volume open attaches at every size",
+          "[security][config][volume]") {
+  // Small, one stripe more or less, the auto target, and an explicit stripe
+  // size: the size and the entries are the creator's.
+  const size_t mib = GENERATE(8, 47, 48, 512, 513, 5000);
+  TempCacheDir tmp("unsized_every_size");
+  CacheConfig config;
+  config.set_ram_cache_size(0);
+  config.set_multi_process(0, 1);
+  const size_t size = mib * 1024 * 1024;
+  auto owner = Cache::create(config);
+  REQUIRE(owner.has_value());
+  REQUIRE((*owner)->add_volume(tmp.path(), size).has_value());
+  REQUIRE((*owner)->start().has_value());
+  auto writer = (*owner)->write_sync(CacheKey("k"), 1);
+  REQUIRE(writer.has_value());
+  const std::vector<std::byte> payload(1, std::byte{7});
+  REQUIRE(writer->write_sync(payload).has_value());
+  REQUIRE(writer->close_sync().has_value());
+  auto peer = Cache::create(config);
+  REQUIRE(peer.has_value());
+  REQUIRE((*peer)->add_volume(tmp.path(), 0).has_value());
+  REQUIRE((*peer)->start().has_value());
+  CHECK((*peer)->stats().stripe_bytes == (*owner)->stats().stripe_bytes);
+  CHECK((*peer)->read_sync(CacheKey("k")).has_value());
+}
+
+TEST_CASE("Unsized volume open leaves a file that is no volume alone",
+          "[security][config][volume]") {
+  TempCacheDir tmp("unsized_no_volume");
+  const std::string path = tmp.path();
+  constexpr uint64_t kLength = uint64_t{64} * 1024 * 1024;
+  const auto head = [&path] {
+    std::string bytes(4096, 'x');
+    std::ifstream in(path, std::ios::binary);
+    in.read(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    REQUIRE(in.good());
+    return bytes;
+  };
+  const auto refuse = [&path] {
+    VolumeConfig config;
+    config.path = path;
+    config.size = 0;
+    Volume volume(config);
+    const auto opened = volume.open();
+    REQUIRE_FALSE(opened.has_value());
+    CHECK(opened.error() == CacheError::Corrupted);
+  };
+  SECTION("without a header") {
+    std::ofstream(path, std::ios::binary) << std::string(4096, 'a');
+    std::filesystem::resize_file(path, kLength);
+  }
+  SECTION("shorter than its header says") {
+    VolumeConfig config;
+    config.path = path;
+    config.size = kLength;
+    REQUIRE(Volume(config).open().has_value());
+    std::filesystem::resize_file(path, kLength - 4096);
+  }
+  const std::string before = head();
+  refuse();
+  CHECK(head() == before);
 }
 
 // =============================================================================

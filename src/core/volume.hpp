@@ -208,7 +208,14 @@ struct VolumeHeader {
   // process never run on one ring (the mode is NOT in the filename: explicit
   // paths and the unsized resolver bypass it).
   uint16_t retain_chunks = 0;
-  uint8_t reserved[22] = {};  // Future use, zero-filled
+  uint8_t reserved1[6] = {};  // pad so layout_fingerprint is 8-byte aligned
+  // layout_fingerprint() of the volume's creator: everything that decides
+  // where an entry goes.  0 = not recorded.  Authoritative: an open without a
+  // configured size whose own layout is not this one is refused; one with a
+  // size resets through the live-peer gate (multi-process).  Kept here as well
+  // as in the file name, because a file can be renamed and a name configured.
+  uint64_t layout_fingerprint = 0;
+  uint8_t reserved[8] = {};  // Future use, zero-filled
 
   [[nodiscard]] bool is_valid() const { return magic == kMagic; }
   [[nodiscard]] bool is_compatible() const {
@@ -225,6 +232,8 @@ static_assert(sizeof(VolumeHeader) == VolumeHeader::kSize,
               "VolumeHeader size must match kSize exactly");
 static_assert(offsetof(VolumeHeader, retain_chunks) == 40,
               "retain_chunks is on-disk format (first reserved bytes)");
+static_assert(offsetof(VolumeHeader, layout_fingerprint) == 48,
+              "layout_fingerprint is on-disk format");
 static_assert(
     std::is_trivially_copyable_v<VolumeHeader>,
     "VolumeHeader must be trivially copyable for memcpy serialization");
@@ -290,11 +299,23 @@ std::string fingerprint_base_stem(const std::string &stem);
 // nullopt when `stem` is not fingerprinted or M does not fit 32 bits.
 std::optional<uint32_t> fingerprint_major(const std::string &stem);
 
-// Filesystems reclaim refuses (locks there are per client, so the lock proof
-// does not see a holder on another machine).  Linux statfs f_type magic, and
-// the BSD/macOS f_fstypename.
-bool reclaim_fs_magic_is_remote(uint64_t f_type);
-bool reclaim_fs_name_is_remote(const std::string &f_fstypename);
+// The filesystems reclaim works on: those known to be local, where the lock
+// proof sees every process that has a file open.  Elsewhere locks can be per
+// machine, so any other filesystem, known or not, is refused.  Linux statfs
+// f_type magic, and the BSD/macOS f_fstypename.
+bool reclaim_fs_magic_is_local(uint64_t f_type);
+bool reclaim_fs_name_is_local(const std::string &f_fstypename);
+
+// How many files one reclaim pass over a directory checks at most.
+inline constexpr size_t kMaxReclaimCandidates = 1024;
+
+// What tells one open file from every other on this machine: device and
+// inode, or on Windows the volume serial number and the file index.
+#ifndef _WIN32
+using FileIdentity = std::pair<dev_t, ino_t>;
+#else
+using FileIdentity = std::pair<uint64_t, uint64_t>;
+#endif
 
 // Reclaim's owner rule (POSIX): the file belongs to one of `owners`, or to
 // root when this process is root and the file has a valid volume header.
@@ -308,10 +329,13 @@ struct ReclaimLiveVolume {
   Tier tier = Tier::kDefault;
   std::optional<uint32_t> owner_uid;  // VolumeConfig::owner
   bool lock_degraded = false;         // Volume::lock_degraded_open()
-#ifndef _WIN32
-  std::pair<dev_t, ino_t> identity{};  // of the open file
-#endif
+  FileIdentity identity{};            // of the open file
 };
+
+// The bytes reset() writes to initialize a volume of this shape: the directory
+// of every stripe.  The volume has to pass stripe_geometry_fits().
+uint64_t directory_bytes(size_t volume_size, size_t explicit_stripe_size,
+                         bool mmap_directory, Tier tier);
 
 // The body of reclaim_cache_files() (cyclone/reclaim.hpp) for one directory,
 // over plain data so it holds no Cache lock while it works.  `live` is every
@@ -1706,6 +1730,32 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // error (see above).  Cleared on every open().
   [[nodiscard]] bool lock_degraded_open() const { return _lock_degraded_open; }
 
+  // How long an open waits at most for other processes that are opening the
+  // same volume (the init lock).  They hold it while they check the volume,
+  // which takes about a millisecond, or initialize it, which takes as long as
+  // the disk needs for what initialization_bytes() counts.  The automatic
+  // limit allows for that at a deliberately slow rate, plus a fixed part, up to
+  // a maximum: a start has to end in a reasonable time, whatever the sizes say.
+  // After it, open() fails with CacheError::Timeout.
+  static constexpr std::chrono::seconds kInitWaitBase{30};
+  static constexpr uint64_t kInitBytesPerSecond = 25'000'000;
+  static constexpr std::chrono::minutes kLongestAutomaticOpenWait{5};
+  [[nodiscard]] static std::chrono::milliseconds automatic_open_wait(
+      uint64_t initialization_bytes);
+  // What a process that initializes this volume has to write: every stripe's
+  // directory and, where extending a file writes it out (Windows), the part
+  // of the file that is not there yet.  Without a configured size it follows
+  // from the header of the existing file, when that is one this volume would
+  // attach to; otherwise 0.
+  [[nodiscard]] uint64_t initialization_bytes() const;
+  // Waits until `deadline` instead of a limit of each open()'s own.
+  // Cache::start() gives all its volumes the same one.  `limit` is the time
+  // it stands for, for the message.
+  void set_open_wait(std::chrono::steady_clock::time_point deadline,
+                     std::chrono::milliseconds limit) {
+    _open_wait = OpenWait{deadline, limit};
+  }
+
 #ifdef CYCLONE_TEST_SEAMS
   // TEST-SEAM BUILDS ONLY.  While s_shared_lock_failures_for_test is
   // nonzero, each shared lifetime-lock acquire fails with errno
@@ -1722,6 +1772,9 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // checks (false) and again just before the unlink (true).
   static inline std::atomic<void (*)(bool before_unlink, const char *name)>
       s_reclaim_hook_for_test{nullptr};
+  // Called once (and cleared) by the next reclaim_directory() that has opened
+  // its directory and has not looked at the live set yet.
+  static inline std::atomic<void (*)()> s_reclaim_dir_hook_for_test{nullptr};
   // Nonzero: reclaim_directory() takes this as the directory's filesystem
   // type (a statfs f_type magic) instead of asking the kernel.
   static inline std::atomic<uint64_t> s_reclaim_fs_magic_for_test{0};
@@ -1736,14 +1789,12 @@ class Volume : public std::enable_shared_from_this<Volume> {
     return total;
   }
 
-#ifndef _WIN32
-  // Live backing-file identity (POSIX): {st_dev, st_ino} from fstat(_fd), or
-  // nullopt when _fd < 0 or fstat fails.  The superseded-file GC builds its
+  // Live backing-file identity, from the open descriptor, or nullopt when the
+  // volume is not open or the query fails.  The superseded-file GC builds its
   // keep-set from THIS normalized kernel identity, never from string paths --
   // an un-normalized path (symlink / ".." / relative alias) could miss a live
-  // file and let GC delete it.  POSIX-only: GC does not run on Windows.
-  [[nodiscard]] std::optional<std::pair<dev_t, ino_t>> backing_identity() const;
-#endif
+  // file and let GC delete it.
+  [[nodiscard]] std::optional<FileIdentity> backing_identity() const;
 
   Task<std::expected<ReadHandle, CacheError>> open_read(const CacheKey &key);
   Task<std::expected<WriteHandle, CacheError>> open_write(
@@ -1781,7 +1832,7 @@ class Volume : public std::enable_shared_from_this<Volume> {
   const VolumeConfig &config() const { return _config; }
   VolumeStats stats() const;
 
-  uint64_t capacity() const { return _config.size; }
+  uint64_t capacity() const { return _volume_size; }
   uint64_t bytes_used() const;
 
   void set_ram_cache(std::shared_ptr<RamCache> cache);
@@ -1952,7 +2003,14 @@ class Volume : public std::enable_shared_from_this<Volume> {
                         size_t count);
 
  private:
-  VolumeConfig _config;
+  // As the caller gave it, for the volume's whole life.  const, so that no
+  // open can turn a volume without a size into one with a size: only the
+  // latter may create, extend or reset its file.
+  const VolumeConfig _config;
+  // The size of the volume: the configured one, or for a volume without one
+  // what the current (or last) open read from the header of the file.  Every
+  // open sets it again.
+  size_t _volume_size = _config.size;
   MultiProcessConfig _mp_config;
   int _fd = -1;
   // This process's write-lock liveness slot on the volume file (issue #32);
@@ -1970,6 +2028,12 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // gate exclusively).
   OpenRetry _last_open_retry = OpenRetry::kNone;
   bool _unlocked_open_on_ambiguous_lock = false;
+  // See set_open_wait().
+  struct OpenWait {
+    std::chrono::steady_clock::time_point deadline;
+    std::chrono::milliseconds limit;
+  };
+  std::optional<OpenWait> _open_wait;
   bool _lock_degraded_open = false;
   // See VolumeStats::whole_file_map_failed.  A GAUGE: cleared on every open().
   std::atomic<bool> _whole_file_map_failed{false};
@@ -2769,6 +2833,12 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // True iff some stripe's on-disk mmap directory carries our magic but a
   // different MmapDirectory::kVersion (pread through _fd; no mapping).
   [[nodiscard]] bool has_foreign_directory_version() const;
+
+  // For an open without a size: whether this volume has the process mode, the
+  // eviction mode and exactly the layout that `header`, a compatible one,
+  // records.  Pure arithmetic; prints the reason of a refusal.
+  [[nodiscard]] std::expected<void, CacheError> check_unsized_open(
+      const VolumeHeader &header) const;
 
   // Crash recovery for a writer that died INSIDE the wrap-intent window: its
   // wrap_intent flag stays set (every read of the stripe misses until the

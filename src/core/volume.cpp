@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <random>
 #include <set>
 #include <span>
 #include <system_error>
@@ -328,12 +329,13 @@ constexpr std::array<std::byte, Volume::kTailFillPage> kZeroPage{};
 // distinct past-EOF bytes (real volume I/O never reaches them):
 //
 //   * INIT lock (kInitLockByte): EXCLUSIVE, held only across open_locked() to
-//     serialize concurrent openers.  A non-creator blocks until the
-//     creator finished initializing (ftruncate -> reset() -> init_stripes()),
-//     or the creator died -- the kernel drops the lock on the LAST close of the
-//     OFD, so a creator crash cannot wedge future openers; the next opener then
-//     repairs the partial state under this lock (reset() publishes the header
-//     LAST, so a torn init reads as a missing header => rerun reset()).
+//     serialize concurrent openers.  A non-creator waits (up to
+//     its open wait limit) until the creator finished initializing (ftruncate
+//     -> reset() -> init_stripes()), or the creator died -- the kernel drops
+//     the lock on the LAST close of the OFD, so a creator crash cannot wedge
+//     future openers; the next opener then repairs the partial state under this
+//     lock (reset() publishes the header LAST, so a torn init reads as a
+//     missing header => rerun reset()).
 //
 //   * LIFETIME lock (kLifetimeLockByte): SHARED, held for the whole life of an
 //     open Volume.  A would-be resetter first PROBES it exclusively
@@ -586,25 +588,30 @@ LockResult ofd_lock(int fd, int cmd, int type, std::uint64_t byte) {
 }
 #endif  // !_WIN32
 
-// Acquire the EXCLUSIVE init lock (blocking).  Returns how it was taken so the
-// matching release can undo the right lock family (None on failure).
-InitLockKind acquire_init_lock(int fd) {
+// One attempt at the EXCLUSIVE init lock, without waiting.  `kind`: how it was
+// taken, so that the matching release undoes the right lock family (None
+// unless Acquired).
+LockResult try_init_lock(int fd, InitLockKind& kind) {
+  kind = InitLockKind::None;
 #ifdef _WIN32
   HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
   if (handle == INVALID_HANDLE_VALUE) {
-    return InitLockKind::None;
+    return LockResult::Unsupported;
   }
   OVERLAPPED ov = lock_overlapped(kInitLockByte);
-  return LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &ov) != 0
-             ? InitLockKind::Ofd  // (Windows: single kind; value unused)
-             : InitLockKind::None;
-#else
-  LockResult r = ofd_lock(fd, F_OFD_SETLKW, F_WRLCK, kInitLockByte);
-  if (r == LockResult::Acquired) {
-    return InitLockKind::Ofd;
+  if (LockFileEx(handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0,
+                 1, 0, &ov) == 0) {
+    return classify_lock_win32(GetLastError());
   }
+  kind = InitLockKind::Ofd;  // (Windows: single kind; value unused)
+  return LockResult::Acquired;
+#else
+  const LockResult r = ofd_lock(fd, F_OFD_SETLK, F_WRLCK, kInitLockByte);
   if (r != LockResult::Unsupported) {
-    return InitLockKind::None;  // genuine error (should not happen for SETLKW)
+    if (r == LockResult::Acquired) {
+      kind = InitLockKind::Ofd;
+    }
+    return r;
   }
   // OFD locks unavailable on this fs: fall back to whole-file flock so
   // the init-lock serialization still holds.  Safe because the lifetime gate
@@ -612,10 +619,39 @@ InitLockKind acquire_init_lock(int fd) {
   // fight.
   int rc = 0;
   do {
-    rc = ::flock(fd, LOCK_EX);
+    rc = ::flock(fd, LOCK_EX | LOCK_NB);
   } while (rc != 0 && errno == EINTR);
-  return rc == 0 ? InitLockKind::Flock : InitLockKind::None;
+  if (rc == 0) {
+    kind = InitLockKind::Flock;
+    return LockResult::Acquired;
+  }
+  return errno == EWOULDBLOCK ? LockResult::Conflict : LockResult::Unsupported;
 #endif
+}
+
+// Acquires the init lock, waiting for another opener until `deadline` at the
+// latest.  Conflict: still held by then.  Unsupported: it cannot be taken at
+// all.  Polls, because a blocking lock call cannot be given a limit.  The pause
+// between two attempts grows, to half a millisecond at first, so that many
+// processes that start together get through quickly, and after a while to 5 ms,
+// so that a long wait costs nothing.
+LockResult acquire_init_lock(int fd, InitLockKind& kind,
+                             std::chrono::steady_clock::time_point deadline) {
+  constexpr std::chrono::microseconds kLongestPauseAtFirst{500};
+  constexpr std::chrono::microseconds kLongestPause{5000};
+  constexpr std::chrono::milliseconds kAtFirst{500};
+  std::chrono::microseconds pause{50};
+  const auto began = std::chrono::steady_clock::now();
+  for (;;) {
+    const LockResult r = try_init_lock(fd, kind);
+    const auto now = std::chrono::steady_clock::now();
+    if (r != LockResult::Conflict || now >= deadline) {
+      return r;
+    }
+    std::this_thread::sleep_for(pause);
+    pause = std::min(pause * 2, now - began < kAtFirst ? kLongestPauseAtFirst
+                                                       : kLongestPause);
+  }
 }
 
 void release_init_lock(int fd, InitLockKind kind) {
@@ -1526,45 +1562,11 @@ std::string resolve_unsized_cache_path(const std::string& path) {
   return best.empty() ? path : best;
 }
 
-std::string fingerprint_cache_path(const std::string& path, size_t size,
-                                   size_t stripe_size, bool mmap_directory,
-                                   Tier tier) {
-  namespace fs = std::filesystem;
-  const fs::path p = utf8_to_path(path);
-  const std::string stem = path_to_utf8(p.stem());
-  const std::string ext = path_to_utf8(p.extension());
+namespace {
 
-  // Unsized mode: a size below the header floor (notably the documented
-  // size == 0 "resolve from the file at open()" mode, see Cache::add_volume)
-  // has no derivable geometry -- compute_stripe_geometry's `size - kSize`
-  // would underflow and hash garbage that even differs by word size.
-  // Resolve to the file a sized current-major peer would be using (see
-  // resolve_unsized_cache_path), falling back to the raw legacy path.
-  if (size < VolumeHeader::kSize) {
-    return resolve_unsized_cache_path(path);
-  }
-
-  // Idempotency: never re-fingerprint an already-fingerprinted path.
-  //
-  // Known limitation (inherent to the no-<regex> tail parse): a contrived
-  // operator-supplied filename whose stem literally ends in
-  // "-<digits>-<16 lowercase hex>" is mistaken for one of our fingerprints and
-  // returned unchanged, so that one hand-named cache does not gain the
-  // fingerprint's cross-format isolation.  It never collides with a genuinely
-  // fingerprinted sibling (whose hash is a 64-bit function of the real
-  // geometry), and same-named peers normally carry the same layout the
-  // operator gave them.  The residual exposure: same-named MP peers whose
-  // configs derive DIFFERENT layouts fall back to the open_locked geometry
-  // gate, whose backstop compares stripe_count only (the raw-size clause is
-  // dropped there) -- a same-count/different-stripe-size change under such a
-  // contrived name is not caught.  Acceptable versus parsing the full grammar
-  // here; operators must not hand-name cache files in the fingerprint shape.
-  if (stem_is_fingerprinted(stem)) {
-    return path;
-  }
-
-  const StripeGeometry g = compute_stripe_geometry(size, stripe_size, tier);
-
+// What the file name and VolumeHeader::layout_fingerprint carry: a hash over
+// everything that decides where the entries of a volume are.
+uint64_t layout_fingerprint(const StripeGeometry& g, bool mmap_directory) {
   // geohash = FNV-1a 64-bit over a CANONICAL, fixed-width, LITTLE-ENDIAN byte
   // serialization, emitted via EXPLICIT byte extraction (never memcpy a struct,
   // never hash a raw size_t) so the value is stable across compiler, word size
@@ -1597,6 +1599,48 @@ std::string fingerprint_cache_path(const std::string& path, size_t size,
   // 7. Directory buckets per stripe (format 10): peers whose binaries size
   // the directory differently never share a file.
   mix_u64_le(static_cast<uint64_t>(g.directory_buckets));
+  return h;
+}
+
+}  // namespace
+
+std::string fingerprint_cache_path(const std::string& path, size_t size,
+                                   size_t stripe_size, bool mmap_directory,
+                                   Tier tier) {
+  namespace fs = std::filesystem;
+  const fs::path p = utf8_to_path(path);
+  const std::string stem = path_to_utf8(p.stem());
+  const std::string ext = path_to_utf8(p.extension());
+
+  // Unsized mode: a size below the header floor (notably the documented
+  // size == 0 "resolve from the file at open()" mode, see Cache::add_volume)
+  // has no derivable geometry -- compute_stripe_geometry's `size - kSize`
+  // would underflow and hash garbage that even differs by word size.
+  // Resolve to the file a sized current-major peer would be using (see
+  // resolve_unsized_cache_path), falling back to the raw legacy path.
+  if (size < VolumeHeader::kSize) {
+    return resolve_unsized_cache_path(path);
+  }
+
+  // Idempotency: never re-fingerprint an already-fingerprinted path.
+  //
+  // Known limitation (inherent to the no-<regex> tail parse): a contrived
+  // operator-supplied filename whose stem literally ends in
+  // "-<digits>-<16 lowercase hex>" is mistaken for one of our fingerprints and
+  // returned unchanged, so that one hand-named cache does not gain the
+  // fingerprint's cross-format isolation.  It never collides with a genuinely
+  // fingerprinted sibling (whose hash is a 64-bit function of the real
+  // geometry), and same-named peers normally carry the same layout the
+  // operator gave them.  Same-named MP peers whose configs derive DIFFERENT
+  // layouts are told apart by the header (VolumeHeader::layout_fingerprint) in
+  // open_locked's geometry gate.
+  if (stem_is_fingerprinted(stem)) {
+    return path;
+  }
+
+  const StripeGeometry g = compute_stripe_geometry(size, stripe_size, tier);
+
+  const uint64_t h = layout_fingerprint(g, mmap_directory);
 
   // Render the full u64 as 16 lowercase hex chars, most-significant nibble
   // first.
@@ -1644,7 +1688,7 @@ bool inodes_match(int fd, const std::string& path) {
 // keep-set is built from this kernel {dev,ino}, never from string paths, so a
 // symlinked / relative / ".."-laden alias of a live volume can never be
 // mistaken for a deletable superseded file.
-std::optional<std::pair<dev_t, ino_t>> Volume::backing_identity() const {
+std::optional<FileIdentity> Volume::backing_identity() const {
   if (_fd < 0) {
     return std::nullopt;
   }
@@ -1906,28 +1950,27 @@ void gc_superseded_volumes(const std::vector<Volume*>& live_volumes,
 // uses the volume, so an open that allows no sharing succeeds only when no
 // process has the file open, and keeps every other open out until it closes.
 
-bool reclaim_fs_magic_is_remote(uint64_t f_type) {
+bool reclaim_fs_magic_is_local(uint64_t f_type) {
   switch (f_type) {
-    case 0x6969:      // NFS
-    case 0x517B:      // SMB
-    case 0xFF534D42:  // CIFS
-    case 0xFE534D42:  // SMB2
-    case 0x01021997:  // 9p
-    case 0x65735546:  // FUSE, virtiofs
-    case 0x00C36400:  // Ceph
-    case 0x5346414F:  // AFS (OpenAFS)
-    case 0x6B414653:  // AFS (kernel)
-    case 0x01161970:  // GFS2
-    case 0x7461636F:  // OCFS2
+    case 0xEF53:      // ext2, ext3, ext4
+    case 0x58465342:  // XFS
+    case 0x9123683E:  // Btrfs
+    case 0x2FC12FC1:  // ZFS
+    case 0xF2F52010:  // F2FS
+    case 0xCA451A4E:  // bcachefs
+    case 0x01021994:  // tmpfs
+    case 0x858458F6:  // ramfs
+    case 0x794C7630:  // overlayfs (its writable layer has to be local)
       return true;
     default:
       return false;
   }
 }
 
-bool reclaim_fs_name_is_remote(const std::string& f_fstypename) {
-  return f_fstypename == "nfs" || f_fstypename == "smbfs" ||
-         f_fstypename == "afpfs" || f_fstypename == "webdav";
+bool reclaim_fs_name_is_local(const std::string& f_fstypename) {
+  return f_fstypename == "apfs" || f_fstypename == "hfs" ||
+         f_fstypename == "ufs" || f_fstypename == "zfs" ||
+         f_fstypename == "tmpfs";
 }
 
 bool reclaim_owner_allows(const std::set<uint32_t>& owners, uint32_t file_uid,
@@ -2001,26 +2044,42 @@ std::optional<ReclaimCandidate> classify_reclaim_name(const ReclaimNames& names,
 
 #ifdef _WIN32
 
-// True unless the directory is proven to be on a local drive.
-bool reclaim_directory_is_remote(const std::string& dir) {
-  // Through a handle, so that a link to a share is seen as the share.
-  HANDLE h =
-      create_file_utf8(dir, FILE_READ_ATTRIBUTES,
-                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                       OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS);
-  if (h == INVALID_HANDLE_VALUE) {
-    return true;
+// The directory of a pass.  The handle shares no deletion, so the directory
+// cannot be renamed or replaced while it is open, and `path` is the
+// directory's own, with every link resolved: all work goes through it.
+struct ReclaimDirHandle {
+  HANDLE handle;
+  std::wstring path;  // empty: could not be opened or resolved
+
+  explicit ReclaimDirHandle(const std::string& dir)
+      : handle(create_file_utf8(dir, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS)) {
+    if (handle == INVALID_HANDLE_VALUE) {
+      return;
+    }
+    std::wstring buffer(32768, L'\0');
+    const DWORD n = GetFinalPathNameByHandleW(handle, buffer.data(),
+                                              static_cast<DWORD>(buffer.size()),
+                                              FILE_NAME_NORMALIZED);
+    if (n != 0 && n < buffer.size()) {
+      buffer.resize(n);
+      path = std::move(buffer);
+    }
   }
-  std::wstring path(32768, L'\0');
-  const DWORD n = GetFinalPathNameByHandleW(
-      h, path.data(), static_cast<DWORD>(path.size()), FILE_NAME_NORMALIZED);
-  CloseHandle(h);
-  if (n == 0 || n >= path.size()) {
-    return true;
+  ReclaimDirHandle(const ReclaimDirHandle&) = delete;
+  ReclaimDirHandle& operator=(const ReclaimDirHandle&) = delete;
+  ~ReclaimDirHandle() {
+    if (handle != INVALID_HANDLE_VALUE) {
+      CloseHandle(handle);
+    }
   }
-  path.resize(n);
+};
+
+// True only when `path` (ReclaimDirHandle::path) is on a local drive.
+bool reclaim_directory_is_local(std::wstring path) {
   if (path.rfind(L"\\\\?\\UNC\\", 0) == 0) {
-    return true;
+    return false;
   }
   if (path.rfind(L"\\\\?\\", 0) == 0) {
     path.erase(0, 4);
@@ -2028,11 +2087,36 @@ bool reclaim_directory_is_remote(const std::string& dir) {
   std::wstring root(path.size() + 2, L'\0');
   if (GetVolumePathNameW(path.c_str(), root.data(),
                          static_cast<DWORD>(root.size())) == 0) {
-    return true;
+    return false;
   }
   const UINT type = GetDriveTypeW(root.c_str());
-  return type == DRIVE_REMOTE || type == DRIVE_UNKNOWN ||
-         type == DRIVE_NO_ROOT_DIR;
+  return type == DRIVE_FIXED || type == DRIVE_REMOVABLE ||
+         type == DRIVE_RAMDISK;
+}
+
+std::optional<FileIdentity> identity_of_handle(HANDLE file) {
+  BY_HANDLE_FILE_INFORMATION info{};
+  if (GetFileInformationByHandle(file, &info) == 0) {
+    return std::nullopt;
+  }
+  return FileIdentity{
+      info.dwVolumeSerialNumber,
+      (uint64_t{info.nFileIndexHigh} << 32) | info.nFileIndexLow};
+}
+
+// The identity of the file at `path`; a link is not followed.
+std::optional<FileIdentity> identity_at(const std::string& path) {
+  // Attributes only: allowed whatever the holders of the file share.
+  HANDLE h =
+      create_file_utf8(path, FILE_READ_ATTRIBUTES,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT);
+  if (h == INVALID_HANDLE_VALUE) {
+    return std::nullopt;
+  }
+  const auto identity = identity_of_handle(h);
+  CloseHandle(h);
+  return identity;
 }
 
 // The Windows owner rule: the file belongs to this process's user; or, when
@@ -2080,6 +2164,16 @@ bool reclaim_owner_allows_handle(HANDLE file, bool valid_header) {
   return allowed;
 }
 
+// A plain file with one link, of an allowed owner.
+bool reclaim_acceptable_handle(HANDLE file, bool valid_header,
+                               BY_HANDLE_FILE_INFORMATION& info) {
+  return GetFileInformationByHandle(file, &info) != 0 &&
+         (info.dwFileAttributes &
+          (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0 &&
+         info.nNumberOfLinks == 1 &&
+         reclaim_owner_allows_handle(file, valid_header);
+}
+
 // Marks the file for deletion through its only handle.  With POSIX semantics
 // the name is free once the handle closes; older systems and other
 // filesystems get the classic disposition.
@@ -2113,6 +2207,22 @@ std::optional<uint64_t> reclaim_file(const std::string& path,
   if (floor.count() > 0) {
     return std::nullopt;  // the write time does not follow mapped writes
   }
+  BY_HANDLE_FILE_INFORMATION info{};
+  // First through a handle that keeps nobody out: a file that may not go in
+  // any case is not opened exclusively, not even for a moment.
+  HANDLE look =
+      create_file_utf8(path, FILE_READ_ATTRIBUTES | READ_CONTROL,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT);
+  if (look == INVALID_HANDLE_VALUE) {
+    return std::nullopt;
+  }
+  const bool may_go =
+      reclaim_acceptable_handle(look, /*valid_header=*/true, info);
+  CloseHandle(look);
+  if (!may_go) {
+    return std::nullopt;
+  }
   // No sharing: fails with ERROR_SHARING_VIOLATION while any process has the
   // file open.
   HANDLE h = create_file_utf8(path, GENERIC_READ | DELETE, /*share=*/0,
@@ -2121,23 +2231,17 @@ std::optional<uint64_t> reclaim_file(const std::string& path,
     return std::nullopt;
   }
   std::optional<uint64_t> removed;
-  BY_HANDLE_FILE_INFORMATION info{};
-  if (GetFileInformationByHandle(h, &info) != 0 &&
-      (info.dwFileAttributes &
-       (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) == 0 &&
-      info.nNumberOfLinks == 1) {
+  std::byte buf[VolumeHeader::kSize];
+  DWORD n = 0;
+  const bool valid_header =
+      ReadFile(h, buf, static_cast<DWORD>(sizeof(buf)), &n, nullptr) != 0 &&
+      n == sizeof(buf) && VolumeHeader::deserialize(buf).is_valid();
+  if (reclaim_acceptable_handle(h, valid_header, info)) {
     const uint64_t size =
         (uint64_t{info.nFileSizeHigh} << 32) | info.nFileSizeLow;
-    std::byte buf[VolumeHeader::kSize];
-    DWORD n = 0;
-    const bool valid_header =
-        ReadFile(h, buf, static_cast<DWORD>(sizeof(buf)), &n, nullptr) != 0 &&
-        n == sizeof(buf) && VolumeHeader::deserialize(buf).is_valid();
     const bool empty_legacy =
         candidate.cls == ReclaimClass::kLegacy && size == 0;
-    if ((valid_header || empty_legacy) &&
-        reclaim_owner_allows_handle(h, valid_header) &&
-        reclaim_delete_handle(h)) {
+    if ((valid_header || empty_legacy) && reclaim_delete_handle(h)) {
       removed = size;
     }
   }
@@ -2147,23 +2251,23 @@ std::optional<uint64_t> reclaim_file(const std::string& path,
 
 #else  // POSIX
 
-// True unless the directory's filesystem is known and local.
-bool reclaim_directory_is_remote(int dir_fd) {
+// True only when the directory's filesystem is known to be local.
+bool reclaim_directory_is_local(int dir_fd) {
 #ifdef CYCLONE_TEST_SEAMS
   if (const uint64_t magic = Volume::s_reclaim_fs_magic_for_test.load();
       magic != 0) {
-    return reclaim_fs_magic_is_remote(magic);
+    return reclaim_fs_magic_is_local(magic);
   }
 #endif
   struct statfs fs{};
   if (::fstatfs(dir_fd, &fs) != 0) {
-    return true;
+    return false;
   }
 #if defined(__linux__)
-  // Through 32 bits: f_type is signed, and CIFS has the top bit set.
-  return reclaim_fs_magic_is_remote(static_cast<uint32_t>(fs.f_type));
+  // Through 32 bits: f_type is signed, and some values have the top bit set.
+  return reclaim_fs_magic_is_local(static_cast<uint32_t>(fs.f_type));
 #else
-  return reclaim_fs_name_is_remote(fs.f_fstypename);
+  return reclaim_fs_name_is_local(fs.f_fstypename);
 #endif
 }
 
@@ -2202,15 +2306,24 @@ void reclaim_seam([[maybe_unused]] bool before_unlink,
 
 // Proves that the candidate may go and removes it; its size, or nullopt for a
 // skip.  The order of the steps is part of the safety argument.
-std::optional<uint64_t> reclaim_file(
-    int dir_fd, const ReclaimCandidate& candidate,
-    const std::set<std::pair<dev_t, ino_t>>& keep, std::chrono::seconds floor) {
+std::optional<uint64_t> reclaim_file(int dir_fd,
+                                     const ReclaimCandidate& candidate,
+                                     const std::set<FileIdentity>& keep,
+                                     std::chrono::seconds floor) {
   const char* const name = candidate.name.c_str();
+  // A plain file with one link, of an allowed owner.
+  const auto acceptable = [&](const struct stat& st, bool valid_header) {
+    return S_ISREG(st.st_mode) && st.st_nlink == 1 &&
+           reclaim_owner_allows(*candidate.owners, st.st_uid, ::geteuid(),
+                                valid_header);
+  };
 
-  // Not a file of the live set.
+  // Not a file of the live set, and one that may go as far as can be told
+  // without opening it (hence a header that is taken to be valid).
   struct stat named{};
   if (::fstatat(dir_fd, name, &named, AT_SYMLINK_NOFOLLOW) != 0 ||
-      keep.find({named.st_dev, named.st_ino}) != keep.end()) {
+      keep.find({named.st_dev, named.st_ino}) != keep.end() ||
+      !acceptable(named, /*valid_header=*/true)) {
     return std::nullopt;
   }
 
@@ -2218,6 +2331,12 @@ std::optional<uint64_t> reclaim_file(
   ReclaimFd file(::openat(
       dir_fd, name, O_RDWR | CYCLONE_NOINHERIT | CYCLONE_VOLUME_OPEN_GUARD));
   if (file.fd < 0) {
+    return std::nullopt;
+  }
+  // The file that was just checked: a lock is never taken on another one.
+  struct stat st{};
+  if (::fstat(file.fd, &st) != 0 || st.st_dev != named.st_dev ||
+      st.st_ino != named.st_ino || !acceptable(st, /*valid_header=*/true)) {
     return std::nullopt;
   }
 
@@ -2236,18 +2355,17 @@ std::optional<uint64_t> reclaim_file(
   file.lifetime_locked = true;
   reclaim_seam(/*before_unlink=*/false, candidate.name);
 
-  // A plain file with one link, of an allowed owner, old enough.  From the
-  // locked descriptor, never from the name.
-  struct stat st{};
-  if (::fstat(file.fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_nlink != 1) {
+  // Again, now that it is locked and with its header: a plain file with one
+  // link, of an allowed owner, old enough.  From the locked descriptor, never
+  // from the name.
+  if (::fstat(file.fd, &st) != 0) {
     return std::nullopt;
   }
   std::byte buf[VolumeHeader::kSize];
   const bool valid_header = ::pread(file.fd, buf, sizeof(buf), 0) ==
                                 static_cast<ssize_t>(sizeof(buf)) &&
                             VolumeHeader::deserialize(buf).is_valid();
-  if (!reclaim_owner_allows(*candidate.owners, st.st_uid, ::geteuid(),
-                            valid_header)) {
+  if (!acceptable(st, valid_header)) {
     return std::nullopt;
   }
   // In whole seconds: a huge floor must not overflow into an elapsed one.
@@ -2279,6 +2397,23 @@ std::optional<uint64_t> reclaim_file(
 
 #endif  // POSIX
 
+// Whether two paths are the same as written, once both are absolute, without
+// "." and ".." and without a final separator.  Looks at no file.
+bool same_path(const std::filesystem::path& a, const std::filesystem::path& b) {
+  const auto plain = [](const std::filesystem::path& p) {
+    std::filesystem::path n = std::filesystem::absolute(p).lexically_normal();
+    return n.has_filename() ? n : n.parent_path();
+  };
+#ifdef _WIN32
+  const std::wstring x = plain(a).wstring();
+  const std::wstring y = plain(b).wstring();
+  return CompareStringOrdinal(x.c_str(), static_cast<int>(x.size()), y.c_str(),
+                              static_cast<int>(y.size()), TRUE) == CSTR_EQUAL;
+#else
+  return plain(a) == plain(b);
+#endif
+}
+
 }  // namespace
 
 std::vector<ReclaimedFile> reclaim_directory(
@@ -2289,11 +2424,24 @@ std::vector<ReclaimedFile> reclaim_directory(
   try {
     const fs::path dir_path = utf8_to_path(dir);
 #ifdef _WIN32
-    const bool remote = reclaim_directory_is_remote(dir);
+    const ReclaimDirHandle dir_handle(dir);
+    if (dir_handle.path.empty()) {
+      return removed;
+    }
+    const fs::path work_path(dir_handle.path);
+    const bool local = reclaim_directory_is_local(dir_handle.path);
     const uint32_t self = 0;  // users are compared by SID, on the handle
+    // The path itself first: a lookup can give another answer than when the
+    // directory was opened.
     const auto in_dir = [&](const fs::path& parent) {
+      if (same_path(parent, dir_path)) {
+        return true;
+      }
       std::error_code ec;
       return fs::equivalent(parent, dir_path, ec) && !ec;
+    };
+    const auto identity_in_dir = [&](const fs::path& name) {
+      return identity_at(path_to_utf8(work_path / name));
     };
 #else
     // Everything below goes through this descriptor, so the directory whose
@@ -2304,21 +2452,41 @@ std::vector<ReclaimedFile> reclaim_directory(
     if (dir_fd.fd < 0 || ::fstat(dir_fd.fd, &dir_st) != 0) {
       return removed;
     }
-    const bool remote = reclaim_directory_is_remote(dir_fd.fd);
+    const bool local = reclaim_directory_is_local(dir_fd.fd);
     const uint32_t self = ::geteuid();
+    // The path itself first: a lookup can give another answer than when the
+    // directory was opened.
     const auto in_dir = [&](const fs::path& parent) {
+      if (same_path(parent, dir_path)) {
+        return true;
+      }
       struct stat st{};
       return ::stat(parent.c_str(), &st) == 0 && st.st_dev == dir_st.st_dev &&
              st.st_ino == dir_st.st_ino;
     };
+    const auto identity_in_dir =
+        [&](const fs::path& name) -> std::optional<FileIdentity> {
+      struct stat st{};
+      if (::fstatat(dir_fd.fd, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        return std::nullopt;
+      }
+      return FileIdentity{st.st_dev, st.st_ino};
+    };
 #endif
-    if (remote) {
+    if (!local) {
       std::fprintf(stderr,
                    "cyclone: not removing old cache files in %s: the directory "
                    "is not on a local filesystem\n",
                    dir.c_str());
       return removed;
     }
+
+#ifdef CYCLONE_TEST_SEAMS
+    if (auto* const hook =
+            Volume::s_reclaim_dir_hook_for_test.exchange(nullptr)) {
+      hook();
+    }
+#endif
 
     ReclaimNames names;
 #ifdef _WIN32
@@ -2333,8 +2501,13 @@ std::vector<ReclaimedFile> reclaim_directory(
     };
     std::set<std::wstring, NameLess> keep;
 #else
-    std::set<std::pair<dev_t, ino_t>> keep;
+    std::set<FileIdentity> keep;
 #endif
+    // A live volume shows that this is its cache's directory, and not another
+    // one that took the place at the path since the volume was opened: the
+    // volume's file name in it is the file the volume has open.
+    bool expected_here = false;
+    bool proven = false;
     for (const ReclaimLiveVolume& volume : live) {
 #ifndef _WIN32
       keep.insert(volume.identity);
@@ -2346,12 +2519,27 @@ std::vector<ReclaimedFile> reclaim_directory(
       if (!in_dir(parent)) {
         continue;
       }
+      expected_here = true;
+      const fs::path file_name = utf8_to_path(volume.file_path).filename();
 #ifdef _WIN32
-      keep.insert(utf8_to_path(volume.file_path).filename().wstring());
+      keep.insert(file_name.wstring());
 #endif
+      if (identity_in_dir(file_name) != volume.identity) {
+        continue;  // lends no names either
+      }
+      proven = true;
       names.add(path_to_utf8(configured.filename()), volume.tier,
                 volume.owner_uid.value_or(self));
     }
+    if (expected_here && !proven) {
+      std::fprintf(stderr,
+                   "cyclone: not removing old cache files in %s: the cache "
+                   "files in use are not in it\n",
+                   dir.c_str());
+      return removed;
+    }
+    // Without a live volume configured here there is nothing to compare with:
+    // the caller vouches for the directory by naming the base names.
     for (const std::string& name : options.extra_base_stems) {
       names.add(name, Tier::kDefault, self);
     }
@@ -2371,16 +2559,32 @@ std::vector<ReclaimedFile> reclaim_directory(
                                                   ? std::chrono::seconds(0)
                                                   : options.incomplete_floor;
 
+    // At most kMaxReclaimCandidates of them, so that a directory full of
+    // files that match but cannot be removed does not hold up the caller.  Of
+    // more, a uniform random choice (reservoir sampling): a pass keeps no
+    // record for the next one, and this way every file has its chance in each.
     std::vector<ReclaimCandidate> candidates;
+    uint64_t found = 0;
+    std::minstd_rand rng(std::random_device{}());
     const auto consider = [&](const std::string& name) {
       auto candidate = classify_reclaim_name(names, name);
-      if (candidate && (candidate->cls != ReclaimClass::kOrphan || orphans)) {
+      if (!candidate || (candidate->cls == ReclaimClass::kOrphan && !orphans)) {
+        return;
+      }
+      ++found;
+      if (candidates.size() < kMaxReclaimCandidates) {
         candidates.push_back(std::move(*candidate));
+        return;
+      }
+      const uint64_t at =
+          std::uniform_int_distribution<uint64_t>(0, found - 1)(rng);
+      if (at < candidates.size()) {
+        candidates[static_cast<size_t>(at)] = std::move(*candidate);
       }
     };
 #ifdef _WIN32
     std::error_code ec;
-    for (fs::directory_iterator it(dir_path, ec), end; !ec && it != end;
+    for (fs::directory_iterator it(work_path, ec), end; !ec && it != end;
          it.increment(ec)) {
       const fs::path name = it->path().filename();
       if (keep.find(name.wstring()) == keep.end()) {
@@ -2407,6 +2611,14 @@ std::vector<ReclaimedFile> reclaim_directory(
     }
 #endif
 
+    if (found > candidates.size()) {
+      std::fprintf(stderr,
+                   "cyclone: checking %llu of %llu old cache files in %s; the "
+                   "others are left for a later pass\n",
+                   static_cast<unsigned long long>(candidates.size()),
+                   static_cast<unsigned long long>(found), dir.c_str());
+    }
+
     for (const ReclaimCandidate& candidate : candidates) {
       // Allocate the report first: nothing may throw once the file is gone.
       ReclaimedFile report{
@@ -2417,7 +2629,9 @@ std::vector<ReclaimedFile> reclaim_directory(
                                              ? orphan_floor
                                              : std::chrono::seconds(0);
 #ifdef _WIN32
-      const auto bytes = reclaim_file(report.path, candidate, floor);
+      const auto bytes =
+          reclaim_file(path_to_utf8(work_path / utf8_to_path(candidate.name)),
+                       candidate, floor);
 #else
       const auto bytes = reclaim_file(dir_fd.fd, candidate, keep, floor);
 #endif
@@ -2431,6 +2645,15 @@ std::vector<ReclaimedFile> reclaim_directory(
   }
   return removed;
 }
+
+#ifdef _WIN32
+std::optional<FileIdentity> Volume::backing_identity() const {
+  if (_fd < 0) {
+    return std::nullopt;
+  }
+  return identity_of_handle(reinterpret_cast<HANDLE>(_get_osfhandle(_fd)));
+}
+#endif
 
 // VolumeHeader implementation — sizeof(VolumeHeader) == kSize (64 bytes),
 // verified by static_assert in volume.hpp, so single-memcpy is safe.
@@ -2567,11 +2790,107 @@ std::expected<void, CacheError> check_volume_file(int fd,
 }  // namespace
 #endif
 
+uint64_t directory_bytes(size_t volume_size, size_t explicit_stripe_size,
+                         bool mmap_directory, Tier tier) {
+  const StripeGeometry geom =
+      compute_stripe_geometry(volume_size, explicit_stripe_size, tier);
+  return uint64_t{geom.num_stripes} *
+         (mmap_directory ? MmapDirectory::required_size(geom.directory_buckets)
+                         : geom.directory_buckets * DirEntry::kSize);
+}
+
+namespace {
+
+// The header at the start of the plain file at `path`, and the file's length.
+// Takes no lock and waits for nothing.
+std::optional<VolumeHeader> peek_header(const std::string& path,
+                                        uint64_t& length) {
+  std::byte buf[VolumeHeader::kSize];
+  bool got = false;
+#ifdef _WIN32
+  HANDLE h =
+      create_file_utf8(path, GENERIC_READ,
+                       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                       OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT);
+  if (h == INVALID_HANDLE_VALUE) {
+    return std::nullopt;
+  }
+  LARGE_INTEGER size{};
+  DWORD n = 0;
+  got = GetFileSizeEx(h, &size) != 0 &&
+        ReadFile(h, buf, static_cast<DWORD>(sizeof(buf)), &n, nullptr) != 0 &&
+        n == sizeof(buf);
+  CloseHandle(h);
+  length = static_cast<uint64_t>(size.QuadPart);
+#else
+  const int fd = ::open(
+      path.c_str(), O_RDONLY | CYCLONE_NOINHERIT | CYCLONE_VOLUME_OPEN_GUARD);
+  if (fd < 0) {
+    return std::nullopt;
+  }
+  struct stat st{};
+  got = ::fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+        ::pread(fd, buf, sizeof(buf), 0) == static_cast<ssize_t>(sizeof(buf));
+  CYCLONE_CLOSE(fd);
+  length = static_cast<uint64_t>(st.st_size);
+#endif
+  if (!got) {
+    return std::nullopt;
+  }
+  return VolumeHeader::deserialize(buf);
+}
+
+}  // namespace
+
+uint64_t Volume::initialization_bytes() const {
+  if (_config.size != 0) {
+    if (!stripe_geometry_fits(_config.size, _config.stripe_size,
+                              _mp_config.enabled, _config.tier)) {
+      return 0;  // open() refuses it
+    }
+    uint64_t bytes = directory_bytes(_config.size, _config.stripe_size,
+                                     _mp_config.enabled, _config.tier);
+#ifdef _WIN32
+    // _chsize_s extends a file by writing zeros to its new end.
+    std::error_code ec;
+    const uint64_t length =
+        std::filesystem::file_size(utf8_to_path(_config.path), ec);
+    bytes += ec ? _config.size
+                : _config.size - std::min<uint64_t>(length, _config.size);
+#endif
+    return bytes;
+  }
+  uint64_t length = 0;
+  const auto header = peek_header(_config.path, length);
+  if (!header || !header->is_compatible() || header->volume_size > length ||
+      !stripe_geometry_fits(static_cast<size_t>(header->volume_size),
+                            _config.stripe_size, _mp_config.enabled,
+                            _config.tier) ||
+      layout_fingerprint(
+          compute_stripe_geometry(static_cast<size_t>(header->volume_size),
+                                  _config.stripe_size, _config.tier),
+          _mp_config.enabled) != header->layout_fingerprint) {
+    return 0;
+  }
+  // The header is written last, so the file has its full length by now.
+  return directory_bytes(static_cast<size_t>(header->volume_size),
+                         _config.stripe_size, _mp_config.enabled, _config.tier);
+}
+
+std::chrono::milliseconds Volume::automatic_open_wait(
+    uint64_t initialization_bytes) {
+  const std::chrono::milliseconds wait =
+      kInitWaitBase + std::chrono::milliseconds(initialization_bytes /
+                                                (kInitBytesPerSecond / 1000));
+  return std::min<std::chrono::milliseconds>(wait, kLongestAutomaticOpenWait);
+}
+
 std::expected<void, CacheError> Volume::open() {
   _last_open_retry = OpenRetry::kNone;
   if (_fd >= 0) {
     return make_unexpected(CacheError::AlreadyOpen);
   }
+  _volume_size = _config.size;  // never what an earlier open found in the file
   // Refuse a geometry that cannot hold its directories before creating or
   // growing any file (an unsized volume is checked once its size is known).
   if (_config.size != 0 &&
@@ -2676,8 +2995,9 @@ std::expected<void, CacheError> Volume::open() {
   // the shared directory underneath the creator's live mmap, race
   // MmapDirectory::init against the creator's zero-fill, or fstat a 0-byte
   // file.  Hold an exclusive lock across the whole validate + initialize
-  // sequence: the creator initializes under the lock, non-creators block
-  // until it is done and then observe a fully initialized volume.
+  // sequence: the creator initializes under the lock, non-creators wait
+  // until it is done and then observe a fully initialized volume.  The wait
+  // is bounded (set_open_wait); an opener that runs into the bound fails.
   //
   // Crash safety: the kernel releases the lock when its holder exits or
   // crashes, so a creator dying mid-init cannot wedge future openers.  The
@@ -2693,22 +3013,95 @@ std::expected<void, CacheError> Volume::open() {
     hook();
   }
 #endif
-  const InitLockKind init_lock = acquire_init_lock(_fd);
-  if (init_lock == InitLockKind::None) {
+  OpenWait wait{};
+  if (_open_wait) {
+    wait = *_open_wait;
+  } else {
+    wait.limit = automatic_open_wait(initialization_bytes());
+    wait.deadline = std::chrono::steady_clock::now() + wait.limit;
+  }
+  InitLockKind init_lock = InitLockKind::None;
+  const LockResult locked = acquire_init_lock(_fd, init_lock, wait.deadline);
+  if (locked != LockResult::Acquired) {
     close();
+    if (locked == LockResult::Conflict) {
+      // Never go ahead without the lock: its holder may be writing the layout.
+      std::fprintf(stderr,
+                   "cyclone: not using volume %s: gave up waiting for another "
+                   "process that is opening it; the limit for all volumes "
+                   "together is %.1f s (CacheConfig::open_wait_limit)\n",
+                   _config.path.c_str(),
+                   static_cast<double>(wait.limit.count()) / 1000.0);
+      return make_unexpected(CacheError::Timeout);
+    }
     return make_unexpected(CacheError::IoError);
   }
 
-  const size_t configured_size = _config.size;
   auto result = open_locked(created_new);
   release_init_lock(_fd, init_lock);
   if (!result) {
     close();
-    // An unsized open took its size from the file.  Forget it, so that a
-    // retry is unsized again: a sized one would create the file.
-    _config.size = configured_size;
+    _volume_size = _config.size;  // nothing is open: no size from a file
   }
   return result;
+}
+
+namespace {
+
+constexpr const char* kOtherLayout =
+    "its layout is not the one this cache derives; use the stripe_size and the "
+    "library version of the process that created it";
+
+std::expected<void, CacheError> refuse_unsized(
+    const std::string& path, const std::string& reason,
+    CacheError error = CacheError::InvalidConfiguration) {
+  std::fprintf(stderr,
+               "cyclone: not using volume %s, opened without a size: %s\n",
+               path.c_str(), reason.c_str());
+  return make_unexpected(error);
+}
+
+}  // namespace
+
+// An unsized opener never resets a volume, whether or not a peer is live (one
+// of another format is refused before this).  It did not choose the file (the
+// resolver did), so a mismatch means its settings are wrong, not the volume: a
+// reset would empty the cache of an owner that is only restarting, and keep
+// that owner out while this opener runs.  Nor does it attach with another
+// layout than the volume's, in either process mode: it would place its entries
+// and directories over the owner's.  So its layout has to be the recorded one,
+// and a volume that records none is refused.
+std::expected<void, CacheError> Volume::check_unsized_open(
+    const VolumeHeader& header) const {
+  if ((header.mmap_directory != 0) != _mp_config.enabled) {
+    return refuse_unsized(
+        _config.path, header.mmap_directory != 0
+                          ? "it is a multi-process volume and this cache is "
+                            "configured for a single process"
+                          : "it is a single-process volume and this cache is "
+                            "configured for multiple processes");
+  }
+  if ((header.retain_chunks != 0) != _config.wrap_retention) {
+    return refuse_unsized(
+        _config.path, header.retain_chunks != 0
+                          ? "it was created with wrap_retention on and this "
+                            "cache has it off"
+                          : "it was created with wrap_retention off and this "
+                            "cache has it on");
+  }
+  if (header.layout_fingerprint == 0) {
+    return refuse_unsized(_config.path, "it does not record its layout");
+  }
+  const StripeGeometry mine =
+      compute_stripe_geometry(static_cast<size_t>(header.volume_size),
+                              _config.stripe_size, _config.tier);
+  if (header.layout_fingerprint !=
+          layout_fingerprint(mine, _mp_config.enabled) ||
+      header.stripe_count != mine.num_stripes ||
+      header.directory_buckets != mine.directory_buckets) {
+    return refuse_unsized(_config.path, kOtherLayout);
+  }
+  return {};
 }
 
 // Body of open() that runs under the exclusive init lock: size
@@ -2732,12 +3125,41 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
   }
 
   const bool unsized = _config.size == 0;
-  if (unsized) {
-    _config.size = st.st_size;
+  if (unsized && st.st_size > 0) {
+    // The volume's size is the one its creator recorded, not the length of
+    // the file: the layout and the memory for the directories follow from it.
+    // A file without a valid header, or shorter than it says, is not a volume
+    // to attach to, and an opener without a size has no layout to give it.
+    const auto header = read_header();
+    // First: what the other fields of another format mean is not known.
+    if (header && !header->is_compatible()) {
+      return refuse_unsized(
+          _config.path,
+          "its format number is " +
+              std::to_string(header->format_version_major) +
+              " and this library uses " +
+              std::to_string(VolumeHeader::kFormatVersionMajor),
+          CacheError::IncompatibleVersion);
+    }
+    if (!header || header->volume_size <= VolumeHeader::kSize ||
+        header->volume_size > static_cast<uint64_t>(st.st_size)) {
+      std::fprintf(stderr,
+                   "cyclone: not using volume %s, opened without a size: it "
+                   "has no valid volume header, or is shorter than its header "
+                   "says\n",
+                   _config.path.c_str());
+      return make_unexpected(CacheError::Corrupted);
+    }
+    // Before anything is sized from the header: nothing is allocated, mapped
+    // or read for a volume this opener does not match.
+    if (auto checked = check_unsized_open(*header); !checked) {
+      return checked;
+    }
+    _volume_size = static_cast<size_t>(header->volume_size);
   }
 
-  if (_config.size == 0 ||
-      !stripe_geometry_fits(_config.size, _config.stripe_size,
+  if (_volume_size == 0 ||
+      !stripe_geometry_fits(_volume_size, _config.stripe_size,
                             _mp_config.enabled, _config.tier)) {
     return make_unexpected(CacheError::InvalidArgument);
   }
@@ -2755,6 +3177,9 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
   } else {
     auto header_result = read_header();
     if (!header_result) {
+      if (unsized) {  // it was readable above; never reset
+        return make_unexpected(header_result.error());
+      }
       // No valid header - treat as incompatible (new or corrupted file)
       needs_reset = true;
     } else {
@@ -2780,7 +3205,7 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
       // rather than read a mp directory at the wrong offset.  0 = pre-v5
       // (unrecorded); those are already caught by is_compatible() above.
       const StripeGeometry derived = compute_stripe_geometry(
-          _config.size, _config.stripe_size, _config.tier);
+          _volume_size, _config.stripe_size, _config.tier);
       const size_t derived_count = derived.num_stripes;
       // With structural-fingerprint filenames (see fingerprint_cache_path),
       // any two configs that resolve to the SAME on-disk file have IDENTICAL
@@ -2795,10 +3220,16 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
       // read at the wrong offset.
       // The persisted directory_buckets is authoritative the same way (v10):
       // the bucket count sets every stripe's directory span and data offset.
+      // The recorded fingerprint covers these and the stripe size, which can
+      // differ at the same count.
+      const uint64_t derived_layout =
+          layout_fingerprint(derived, _mp_config.enabled);
       const bool geometry_mismatch =
           _mp_config.enabled &&
           ((header.stripe_count != 0 && header.stripe_count != derived_count) ||
-           header.directory_buckets != derived.directory_buckets);
+           header.directory_buckets != derived.directory_buckets ||
+           (header.layout_fingerprint != 0 &&
+            header.layout_fingerprint != derived_layout));
       // A stripe directory of ANOTHER MmapDirectory version (valid magic,
       // wrong version) belongs to a binary whose reader protocol differs
       // from ours (v1 counts borrows in the retired header slot and never
@@ -2826,46 +3257,14 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
       // takes the newest file of either mode and can get here.
       const bool process_mode_mismatch =
           (header.mmap_directory != 0) != _mp_config.enabled;
-      // An unsized opener never resets a valid volume of this format, whether
-      // or not a peer is live.  It did not choose the file (the resolver
-      // did) and has no layout of its own, so a mismatch means its settings
-      // are wrong, not the volume: a reset would empty the cache of an owner
-      // that is only restarting, and keep that owner out while this opener
-      // runs.  A single-process volume may differ in the chunk COUNT alone
-      // (an explicit stripe_size the opener does not know); that is not
-      // another mode and has no persistent entries to lose, so it still
-      // takes the gate below.
-      if (unsized && header.is_compatible()) {
-        const char* wrong = nullptr;
-        if (process_mode_mismatch) {
-          wrong = header.mmap_directory != 0
-                      ? "it is a multi-process volume and this cache is "
-                        "configured for a single process"
-                      : "it is a single-process volume and this cache is "
-                        "configured for multiple processes";
-        } else if ((header.retain_chunks != 0) != _config.wrap_retention) {
-          wrong = header.retain_chunks != 0
-                      ? "it was created with wrap_retention on and this cache "
-                        "has it off"
-                      : "it was created with wrap_retention off and this "
-                        "cache has it on";
-        } else if (geometry_mismatch || directory_version_mismatch) {
-          wrong =
-              "its layout is not the one this cache derives; use the "
-              "stripe_size and the library version of the process that "
-              "created it";
-        }
-        if (wrong != nullptr) {
-          std::fprintf(stderr,
-                       "cyclone: not using volume %s, opened without a size: "
-                       "%s\n",
-                       _config.path.c_str(), wrong);
-          return make_unexpected(CacheError::InvalidConfiguration);
-        }
-      }
       if (!header.is_compatible() || geometry_mismatch ||
           directory_version_mismatch || mode_mismatch ||
           process_mode_mismatch) {
+        // An unsized opener never resets.  check_unsized_open has compared
+        // most of this by now; the directories' version is left.
+        if (unsized) {
+          return refuse_unsized(_config.path, kOtherLayout);
+        }
         if (!_config.auto_reset_on_incompatible) {
           return make_unexpected(CacheError::IncompatibleVersion);
         }
@@ -2965,13 +3364,24 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
     }
   }
 
+  // Extending and resetting a file start here and nowhere else, and only for
+  // an opener that was given a size, whatever the checks above concluded.
+  if (unsized &&
+      (needs_reset || static_cast<uint64_t>(st.st_size) < _volume_size)) {
+    if (holding_exclusive) {
+      unlock_lifetime(_fd);
+    }
+    return refuse_unsized(_config.path, "it would have to be initialized",
+                          CacheError::Corrupted);
+  }
+
   // Pre-allocate the file to the configured size.  On POSIX this uses
   // ftruncate(); on Windows it uses _chsize_s() which also extends files.
   // _chsize_s returns 0 on success and a positive errno on failure (unlike
   // ftruncate which returns -1), so we use != 0 for cross-platform compat.
   //
-  if (static_cast<size_t>(st.st_size) < _config.size) {
-    if (CYCLONE_FTRUNCATE(_fd, _config.size) != 0) {
+  if (static_cast<size_t>(st.st_size) < _volume_size) {
+    if (CYCLONE_FTRUNCATE(_fd, _volume_size) != 0) {
       if (holding_exclusive) {
         unlock_lifetime(_fd);
       }
@@ -3279,7 +3689,7 @@ std::expected<void, CacheError> Volume::reset() {
   }
 
   // Minimum size: must fit at least the volume header
-  if (_config.size <= VolumeHeader::kSize) {
+  if (_volume_size <= VolumeHeader::kSize) {
     return make_unexpected(CacheError::InvalidArgument);
   }
 
@@ -3313,7 +3723,7 @@ std::expected<void, CacheError> Volume::reset() {
   // document as ahead-of-cursor.  Zeroing the whole volume would turn a reset
   // into a multi-GB write for no added safety.
   const StripeGeometry geom =
-      compute_stripe_geometry(_config.size, _config.stripe_size, _config.tier);
+      compute_stripe_geometry(_volume_size, _config.stripe_size, _config.tier);
   const size_t dir_size =
       _mp_config.enabled ? MmapDirectory::required_size(geom.directory_buckets)
                          : geom.directory_buckets * DirEntry::kSize;
@@ -3332,10 +3742,10 @@ std::expected<void, CacheError> Volume::reset() {
     // may run past the end of the file (paranoia for tiny/odd test volumes,
     // where a stripe can be smaller than a full directory).
     size_t remaining = std::min(dir_size, stripe_size);
-    if (stripe_offset >= _config.size) {
+    if (stripe_offset >= _volume_size) {
       break;
     }
-    remaining = std::min<size_t>(remaining, _config.size - stripe_offset);
+    remaining = std::min<size_t>(remaining, _volume_size - stripe_offset);
 
     uint64_t clear_offset = stripe_offset;
     while (remaining > 0) {
@@ -3375,11 +3785,12 @@ std::expected<void, CacheError> Volume::reset() {
   header.format_version_major = VolumeHeader::kFormatVersionMajor;
   header.format_version_minor = VolumeHeader::kFormatVersionMinor;
   header.creation_time = static_cast<uint64_t>(std::time(nullptr));
-  header.volume_size = _config.size;
+  header.volume_size = _volume_size;
   header.directory_buckets = static_cast<uint32_t>(geom.directory_buckets);
   header.mmap_directory = _mp_config.enabled ? 1 : 0;
   header.stripe_count = geom.num_stripes;
   header.retain_chunks = expected_retain_chunks();
+  header.layout_fingerprint = layout_fingerprint(geom, _mp_config.enabled);
 
   auto write_result = write_header(header);
   if (!write_result) {
@@ -3409,7 +3820,7 @@ static_assert(kMaxDirectoryBuckets <= UINT32_MAX,
 
 bool Volume::has_foreign_directory_version() const {
   const StripeGeometry geom =
-      compute_stripe_geometry(_config.size, _config.stripe_size, _config.tier);
+      compute_stripe_geometry(_volume_size, _config.stripe_size, _config.tier);
   uint64_t offset = VolumeHeader::kSize;
   std::array<std::byte, sizeof(MmapDirectory::Header)> head{};
   for (size_t i = 0; i < geom.num_stripes; ++i) {
@@ -3476,7 +3887,7 @@ void Volume::configure_frontier(Stripe& stripe) const {
 
 std::expected<void, CacheError> Volume::init_stripes(bool exclusive) {
   // Account for volume header at the start
-  size_t usable_size = _config.size - VolumeHeader::kSize;
+  size_t usable_size = _volume_size - VolumeHeader::kSize;
 
   // Stripe count matters for lease-based region pinning: wraps gate at
   // STRIPE granularity, so a single-stripe volume lets one live read borrow
@@ -3491,7 +3902,7 @@ std::expected<void, CacheError> Volume::init_stripes(bool exclusive) {
   // size is a multiple of the page size -- which is why BOTH paths page-floor
   // their base stripe size.
   const StripeGeometry geom =
-      compute_stripe_geometry(_config.size, _config.stripe_size, _config.tier);
+      compute_stripe_geometry(_volume_size, _config.stripe_size, _config.tier);
   const size_t num_stripes = geom.num_stripes;
   const size_t base_stripe_size = geom.base_stripe_size;
   const size_t stripe_remainder = geom.stripe_remainder;
@@ -5616,7 +6027,7 @@ std::expected<void, CacheError> Volume::commit_write_slot(Stripe* stripe,
 
 VolumeStats Volume::stats() const {
   VolumeStats result;
-  result.bytes_capacity = _config.size;
+  result.bytes_capacity = _volume_size;
   result.stripe_count = _stripes.size();
   result.reset_gate_degraded =
       _reset_gate_degraded.load(std::memory_order_relaxed) ? 1 : 0;
@@ -6526,7 +6937,7 @@ uint16_t Volume::expected_retain_chunks() const {
     return 0;
   }
   const StripeGeometry geom =
-      compute_stripe_geometry(_config.size, _config.stripe_size, _config.tier);
+      compute_stripe_geometry(_volume_size, _config.stripe_size, _config.tier);
   const uint64_t dir_bytes =
       stripe_directory_span(_mp_config.enabled, geom.directory_buckets);
   const uint64_t base = geom.base_stripe_size;
