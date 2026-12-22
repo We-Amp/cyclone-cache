@@ -3054,24 +3054,25 @@ constexpr const char* kOtherLayout =
     "its layout is not the one this cache derives; use the stripe_size and the "
     "library version of the process that created it";
 
-std::expected<void, CacheError> refuse_unsized(const std::string& path,
-                                               const char* reason) {
+std::expected<void, CacheError> refuse_unsized(
+    const std::string& path, const std::string& reason,
+    CacheError error = CacheError::InvalidConfiguration) {
   std::fprintf(stderr,
                "cyclone: not using volume %s, opened without a size: %s\n",
-               path.c_str(), reason);
-  return make_unexpected(CacheError::InvalidConfiguration);
+               path.c_str(), reason.c_str());
+  return make_unexpected(error);
 }
 
 }  // namespace
 
-// An unsized opener never resets a valid volume of this format, whether or not
-// a peer is live.  It did not choose the file (the resolver did), so a
-// mismatch means its settings are wrong, not the volume: a reset would empty
-// the cache of an owner that is only restarting, and keep that owner out while
-// this opener runs.  Nor does it attach with another layout than the volume's,
-// in either process mode: it would place its entries and directories over the
-// owner's.  So its layout has to be the recorded one, and a volume that
-// records none is refused.
+// An unsized opener never resets a volume, whether or not a peer is live (one
+// of another format is refused before this).  It did not choose the file (the
+// resolver did), so a mismatch means its settings are wrong, not the volume: a
+// reset would empty the cache of an owner that is only restarting, and keep
+// that owner out while this opener runs.  Nor does it attach with another
+// layout than the volume's, in either process mode: it would place its entries
+// and directories over the owner's.  So its layout has to be the recorded one,
+// and a volume that records none is refused.
 std::expected<void, CacheError> Volume::check_unsized_open(
     const VolumeHeader& header) const {
   if ((header.mmap_directory != 0) != _mp_config.enabled) {
@@ -3132,6 +3133,16 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
     // A file without a valid header, or shorter than it says, is not a volume
     // to attach to, and an opener without a size has no layout to give it.
     const auto header = read_header();
+    // First: what the other fields of another format mean is not known.
+    if (header && !header->is_compatible()) {
+      return refuse_unsized(
+          _config.path,
+          "its format number is " +
+              std::to_string(header->format_version_major) +
+              " and this library uses " +
+              std::to_string(VolumeHeader::kFormatVersionMajor),
+          CacheError::IncompatibleVersion);
+    }
     if (!header || header->volume_size <= VolumeHeader::kSize ||
         header->volume_size > static_cast<uint64_t>(st.st_size)) {
       std::fprintf(stderr,
@@ -3143,10 +3154,8 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
     }
     // Before anything is sized from the header: nothing is allocated, mapped
     // or read for a volume this opener does not match.
-    if (header->is_compatible()) {
-      if (auto checked = check_unsized_open(*header); !checked) {
-        return checked;
-      }
+    if (auto checked = check_unsized_open(*header); !checked) {
+      return checked;
     }
     _config.size = static_cast<size_t>(header->volume_size);
   }
@@ -3170,6 +3179,9 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
   } else {
     auto header_result = read_header();
     if (!header_result) {
+      if (unsized) {  // it was readable above; never reset
+        return make_unexpected(header_result.error());
+      }
       // No valid header - treat as incompatible (new or corrupted file)
       needs_reset = true;
     } else {
@@ -3247,16 +3259,14 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
       // takes the newest file of either mode and can get here.
       const bool process_mode_mismatch =
           (header.mmap_directory != 0) != _mp_config.enabled;
-      // An unsized opener never resets a valid volume of this format (see
-      // check_unsized_open, which has compared the rest by now).
-      if (unsized && header.is_compatible() &&
-          (geometry_mismatch || directory_version_mismatch || mode_mismatch ||
-           process_mode_mismatch)) {
-        return refuse_unsized(_config.path, kOtherLayout);
-      }
       if (!header.is_compatible() || geometry_mismatch ||
           directory_version_mismatch || mode_mismatch ||
           process_mode_mismatch) {
+        // An unsized opener never resets.  check_unsized_open has compared
+        // most of this by now; the directories' version is left.
+        if (unsized) {
+          return refuse_unsized(_config.path, kOtherLayout);
+        }
         if (!_config.auto_reset_on_incompatible) {
           return make_unexpected(CacheError::IncompatibleVersion);
         }

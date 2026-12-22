@@ -589,13 +589,21 @@ std::string file_bytes(const std::string& file) {
   return bytes;
 }
 
-void check_refused(Cache& cache) {
+void check_refused(Cache& cache,
+                   CacheError error = CacheError::InvalidConfiguration) {
   // Twice: a refused open must not turn the next one into a sized one.
   for (int attempt = 0; attempt < 2; ++attempt) {
     const auto started = cache.start();
     REQUIRE_FALSE(started.has_value());
-    CHECK(started.error() == CacheError::InvalidConfiguration);
+    CHECK(started.error() == error);
   }
+}
+
+void set_format(const std::string& file, uint16_t major) {
+  std::fstream f(file, std::ios::in | std::ios::out | std::ios::binary);
+  f.seekp(offsetof(VolumeHeader, format_version_major));
+  f.write(reinterpret_cast<const char*>(&major), sizeof(major));
+  REQUIRE(f.good());
 }
 
 }  // namespace
@@ -842,6 +850,94 @@ TEST_CASE(
   CHECK(opened.error() == CacheError::InvalidConfiguration);
   CHECK(opener.config().size == 0);
   CHECK(std::filesystem::file_size(file) == kClaimed);
+}
+
+TEST_CASE(
+    "reset gate: an unsized opener leaves a volume of another format as it is",
+    "[reset-gate-spawn][multiprocess][open]") {
+  constexpr uint16_t kMajor = VolumeHeader::kFormatVersionMajor;
+  const bool multi_process = GENERATE(true, false);
+  const uint16_t major =
+      GENERATE(uint16_t{1}, uint16_t{kMajor - 1}, uint16_t{kMajor + 1});
+  const bool renamed = GENERATE(false, true);
+  const bool held = GENERATE(false, true);
+  CAPTURE(multi_process, major, renamed, held);
+  TempCacheDir tmp;
+  auto owner = make_cache(config_for(multi_process), tmp.path(), kVolSize);
+  REQUIRE(owner->start().has_value());
+  put(*owner, "key");
+  std::string file = owner->volume_files()[0].file_path;
+  owner->stop();
+  if (renamed) {
+    const std::string name = tmp.path("renamed.dat");
+    std::filesystem::rename(file, name);
+    file = name;
+  }
+  std::unique_ptr<Cache> holder;
+  if (held) {
+    holder = make_cache(config_for(multi_process), file, 0);
+    REQUIRE(holder->start().has_value());
+    put(*holder, "key");
+  }
+  set_format(file, major);
+  const std::string before = held ? std::string() : file_bytes(file);
+
+  VolumeConfig volume;
+  volume.path = file;
+  volume.auto_reset_on_incompatible = GENERATE(true, false);
+  auto created = Cache::create(config_for(multi_process));
+  REQUIRE(created.has_value());
+  Cache& other = **created;
+  REQUIRE(other.add_volume(volume).has_value());
+  check_refused(other, CacheError::IncompatibleVersion);
+  if (held) {
+    CHECK(has(*holder, "key"));
+    return;
+  }
+  CHECK((file_bytes(file) == before));
+  // The format is looked at first: another one may keep its size elsewhere.
+  {
+    std::fstream f(file, std::ios::in | std::ios::out | std::ios::binary);
+    f.seekp(offsetof(VolumeHeader, volume_size));
+    f.write(std::string(8, '\0').data(), 8);
+    REQUIRE(f.good());
+  }
+  check_refused(other, CacheError::IncompatibleVersion);
+  if (!renamed) {
+    // The owner still resets it, and then the same opener attaches.
+    REQUIRE(owner->start().has_value());
+    put(*owner, "new");
+    owner->stop();
+    REQUIRE(other.start().has_value());
+  }
+}
+
+TEST_CASE("reset gate: after an upgrade an unsized opener finds the new file",
+          "[reset-gate-spawn][multiprocess][open]") {
+  TempCacheDir tmp;
+  const std::string path = tmp.path();
+  // An old volume under the configured name itself, and nothing else yet.
+  std::filesystem::rename(create_populated_volume(path, 1), path);
+  set_format(path, uint16_t{VolumeHeader::kFormatVersionMajor - 1});
+  const std::string before = file_bytes(path);
+  auto early = make_cache(mp_config(), path, 0);
+  check_refused(*early, CacheError::IncompatibleVersion);
+
+  auto owner = make_cache(mp_config(), path, kVolSize);
+  REQUIRE(owner->start().has_value());
+  put(*owner, "key");
+  const std::string file = owner->volume_files()[0].file_path;
+  REQUIRE(file != path);
+  // The old file is no candidate, not even as the newer one.
+  std::filesystem::last_write_time(
+      path, std::filesystem::last_write_time(file) + std::chrono::hours(1));
+  auto peer = make_cache(mp_config(), path, 0);
+  CHECK(peer->volume_files()[0].file_path == file);
+  REQUIRE(peer->start().has_value());
+  CHECK(has(*peer, "key"));
+  // The early one chose its file when the volume was added.
+  check_refused(*early, CacheError::IncompatibleVersion);
+  CHECK((file_bytes(path) == before));
 }
 
 TEST_CASE("reset gate: the layout check does not depend on the file's name",

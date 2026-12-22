@@ -75,9 +75,10 @@ Adds a storage volume to the cache.
 - `config`: Volume configuration, or
 - `path`: Path to cache file
 - `size`: Size in bytes (0 = use the size of the existing volume, from its
-  header). An open with size 0 never creates a volume and never resets a valid
-  one of this format: `start()` fails with `InvalidConfiguration` if the
-  file's process mode, eviction mode or layout is not this cache's. If the volume was created with an explicit
+  header). An open with size 0 never creates a volume and never resets one:
+  `start()` fails with `InvalidConfiguration` if the file's process mode,
+  eviction mode or layout is not this cache's, and with `IncompatibleVersion`
+  if it has another format number. If the volume was created with an explicit
   `stripe_size`, set the same one here
 
 **Returns:**
@@ -91,9 +92,11 @@ std::expected<void, CacheError> start();
 
 Starts the cache, initializing all volumes and enabling operations.
 
-Fails with `CacheError::Timeout` when other processes keep its volumes from being
-opened for longer than `CacheConfig::open_wait_limit`, and with `CacheError::Corrupted` when a volume added
-with size 0 has no valid header. See [multi-process.md](multi-process.md).
+Fails with `CacheError::Timeout` when other processes keep its volumes from
+being opened for longer than `CacheConfig::open_wait_limit`. For a volume added
+with size 0, it fails with `CacheError::Corrupted` when the file has no valid
+header, and with `CacheError::IncompatibleVersion` when its format is another
+one. See [multi-process.md](multi-process.md).
 
 ```cpp
 void stop();

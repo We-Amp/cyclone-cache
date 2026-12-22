@@ -40,6 +40,12 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   checks the recorded process mode too: on a mismatch it is refused with
   `ResetRefusedLivePeer` while another process holds the file, and resets the
   file otherwise.
+- **An open without a size never resets a cache file of another format.** On
+  an explicit path or a renamed file it took the size from such a file and
+  then reset it when no other process held it. Now `start()` fails with
+  `IncompatibleVersion` (C API: `CYCLONE_INCOMPATIBLE_VERSION`), prints both
+  format numbers and leaves the file as it is. So an open without a size
+  never creates a volume and never resets one.
 - **A process that opened a cache without a size could overwrite part of the
   entries of the cache's owner when only their stripe sizes differed.** Two
   stripe sizes can give the same number of stripes, and only the number was

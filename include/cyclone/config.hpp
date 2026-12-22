@@ -879,10 +879,11 @@ struct CacheConfig {
 struct VolumeConfig {
   std::string path;
   // 0 = attach to an existing volume and take the size from it.  Such an open
-  // never creates a volume and never resets a valid one of this format: if the
-  // process mode, the eviction mode or the layout of the file is not this
-  // cache's, start() fails with InvalidConfiguration.  A volume created with
-  // an explicit stripe_size needs the same stripe_size here.
+  // never creates a volume and never resets one: start() fails with
+  // InvalidConfiguration if the process mode, the eviction mode or the layout
+  // of the file is not this cache's, and with IncompatibleVersion if the file
+  // has another format number.  A volume created with an explicit stripe_size
+  // needs the same stripe_size here.  The file is chosen by add_volume().
   size_t size = 0;
 
   // Which tier this volume serves.  kDefault volumes participate in the
@@ -932,8 +933,7 @@ struct VolumeConfig {
   // Version compatibility behavior
   // If true (default): automatically reset/purge cache on version mismatch
   // If false: return IncompatibleVersion error instead
-  // (An open with size 0 never resets a valid volume of this format; see
-  // size.)
+  // (An open with size 0 never resets a volume; see size.)
   bool auto_reset_on_incompatible = true;
 
   // Unlink superseded alternates on write (default ON).  Re-recording an
