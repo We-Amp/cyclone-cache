@@ -44,8 +44,10 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   an explicit path or a renamed file it took the size from such a file and
   then reset it when no other process held it. Now `start()` fails with
   `IncompatibleVersion` (C API: `CYCLONE_INCOMPATIBLE_VERSION`), prints both
-  format numbers and leaves the file as it is. So an open without a size
-  never creates a volume and never resets one.
+  format numbers and leaves the file as it is. The same `Cache` started again
+  also created or reset a file, because it kept the size it had found the
+  first time. So an open without a size never creates a volume and never
+  resets one, at any `start()`.
 - **A process that opened a cache without a size could overwrite part of the
   entries of the cache's owner when only their stripe sizes differed.** Two
   stripe sizes can give the same number of stripes, and only the number was

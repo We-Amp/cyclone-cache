@@ -2890,6 +2890,7 @@ std::expected<void, CacheError> Volume::open() {
   if (_fd >= 0) {
     return make_unexpected(CacheError::AlreadyOpen);
   }
+  _volume_size = _config.size;  // never what an earlier open found in the file
   // Refuse a geometry that cannot hold its directories before creating or
   // growing any file (an unsized volume is checked once its size is known).
   if (_config.size != 0 &&
@@ -3036,14 +3037,11 @@ std::expected<void, CacheError> Volume::open() {
     return make_unexpected(CacheError::IoError);
   }
 
-  const size_t configured_size = _config.size;
   auto result = open_locked(created_new);
   release_init_lock(_fd, init_lock);
   if (!result) {
     close();
-    // An unsized open took its size from the file.  Forget it, so that a
-    // retry is unsized again: a sized one would create the file.
-    _config.size = configured_size;
+    _volume_size = _config.size;  // nothing is open: no size from a file
   }
   return result;
 }
@@ -3157,11 +3155,11 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
     if (auto checked = check_unsized_open(*header); !checked) {
       return checked;
     }
-    _config.size = static_cast<size_t>(header->volume_size);
+    _volume_size = static_cast<size_t>(header->volume_size);
   }
 
-  if (_config.size == 0 ||
-      !stripe_geometry_fits(_config.size, _config.stripe_size,
+  if (_volume_size == 0 ||
+      !stripe_geometry_fits(_volume_size, _config.stripe_size,
                             _mp_config.enabled, _config.tier)) {
     return make_unexpected(CacheError::InvalidArgument);
   }
@@ -3207,7 +3205,7 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
       // rather than read a mp directory at the wrong offset.  0 = pre-v5
       // (unrecorded); those are already caught by is_compatible() above.
       const StripeGeometry derived = compute_stripe_geometry(
-          _config.size, _config.stripe_size, _config.tier);
+          _volume_size, _config.stripe_size, _config.tier);
       const size_t derived_count = derived.num_stripes;
       // With structural-fingerprint filenames (see fingerprint_cache_path),
       // any two configs that resolve to the SAME on-disk file have IDENTICAL
@@ -3366,13 +3364,24 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
     }
   }
 
+  // Extending and resetting a file start here and nowhere else, and only for
+  // an opener that was given a size, whatever the checks above concluded.
+  if (unsized &&
+      (needs_reset || static_cast<uint64_t>(st.st_size) < _volume_size)) {
+    if (holding_exclusive) {
+      unlock_lifetime(_fd);
+    }
+    return refuse_unsized(_config.path, "it would have to be initialized",
+                          CacheError::Corrupted);
+  }
+
   // Pre-allocate the file to the configured size.  On POSIX this uses
   // ftruncate(); on Windows it uses _chsize_s() which also extends files.
   // _chsize_s returns 0 on success and a positive errno on failure (unlike
   // ftruncate which returns -1), so we use != 0 for cross-platform compat.
   //
-  if (static_cast<size_t>(st.st_size) < _config.size) {
-    if (CYCLONE_FTRUNCATE(_fd, _config.size) != 0) {
+  if (static_cast<size_t>(st.st_size) < _volume_size) {
+    if (CYCLONE_FTRUNCATE(_fd, _volume_size) != 0) {
       if (holding_exclusive) {
         unlock_lifetime(_fd);
       }
@@ -3680,7 +3689,7 @@ std::expected<void, CacheError> Volume::reset() {
   }
 
   // Minimum size: must fit at least the volume header
-  if (_config.size <= VolumeHeader::kSize) {
+  if (_volume_size <= VolumeHeader::kSize) {
     return make_unexpected(CacheError::InvalidArgument);
   }
 
@@ -3714,7 +3723,7 @@ std::expected<void, CacheError> Volume::reset() {
   // document as ahead-of-cursor.  Zeroing the whole volume would turn a reset
   // into a multi-GB write for no added safety.
   const StripeGeometry geom =
-      compute_stripe_geometry(_config.size, _config.stripe_size, _config.tier);
+      compute_stripe_geometry(_volume_size, _config.stripe_size, _config.tier);
   const size_t dir_size =
       _mp_config.enabled ? MmapDirectory::required_size(geom.directory_buckets)
                          : geom.directory_buckets * DirEntry::kSize;
@@ -3733,10 +3742,10 @@ std::expected<void, CacheError> Volume::reset() {
     // may run past the end of the file (paranoia for tiny/odd test volumes,
     // where a stripe can be smaller than a full directory).
     size_t remaining = std::min(dir_size, stripe_size);
-    if (stripe_offset >= _config.size) {
+    if (stripe_offset >= _volume_size) {
       break;
     }
-    remaining = std::min<size_t>(remaining, _config.size - stripe_offset);
+    remaining = std::min<size_t>(remaining, _volume_size - stripe_offset);
 
     uint64_t clear_offset = stripe_offset;
     while (remaining > 0) {
@@ -3776,7 +3785,7 @@ std::expected<void, CacheError> Volume::reset() {
   header.format_version_major = VolumeHeader::kFormatVersionMajor;
   header.format_version_minor = VolumeHeader::kFormatVersionMinor;
   header.creation_time = static_cast<uint64_t>(std::time(nullptr));
-  header.volume_size = _config.size;
+  header.volume_size = _volume_size;
   header.directory_buckets = static_cast<uint32_t>(geom.directory_buckets);
   header.mmap_directory = _mp_config.enabled ? 1 : 0;
   header.stripe_count = geom.num_stripes;
@@ -3811,7 +3820,7 @@ static_assert(kMaxDirectoryBuckets <= UINT32_MAX,
 
 bool Volume::has_foreign_directory_version() const {
   const StripeGeometry geom =
-      compute_stripe_geometry(_config.size, _config.stripe_size, _config.tier);
+      compute_stripe_geometry(_volume_size, _config.stripe_size, _config.tier);
   uint64_t offset = VolumeHeader::kSize;
   std::array<std::byte, sizeof(MmapDirectory::Header)> head{};
   for (size_t i = 0; i < geom.num_stripes; ++i) {
@@ -3878,7 +3887,7 @@ void Volume::configure_frontier(Stripe& stripe) const {
 
 std::expected<void, CacheError> Volume::init_stripes(bool exclusive) {
   // Account for volume header at the start
-  size_t usable_size = _config.size - VolumeHeader::kSize;
+  size_t usable_size = _volume_size - VolumeHeader::kSize;
 
   // Stripe count matters for lease-based region pinning: wraps gate at
   // STRIPE granularity, so a single-stripe volume lets one live read borrow
@@ -3893,7 +3902,7 @@ std::expected<void, CacheError> Volume::init_stripes(bool exclusive) {
   // size is a multiple of the page size -- which is why BOTH paths page-floor
   // their base stripe size.
   const StripeGeometry geom =
-      compute_stripe_geometry(_config.size, _config.stripe_size, _config.tier);
+      compute_stripe_geometry(_volume_size, _config.stripe_size, _config.tier);
   const size_t num_stripes = geom.num_stripes;
   const size_t base_stripe_size = geom.base_stripe_size;
   const size_t stripe_remainder = geom.stripe_remainder;
@@ -6018,7 +6027,7 @@ std::expected<void, CacheError> Volume::commit_write_slot(Stripe* stripe,
 
 VolumeStats Volume::stats() const {
   VolumeStats result;
-  result.bytes_capacity = _config.size;
+  result.bytes_capacity = _volume_size;
   result.stripe_count = _stripes.size();
   result.reset_gate_degraded =
       _reset_gate_degraded.load(std::memory_order_relaxed) ? 1 : 0;
@@ -6928,7 +6937,7 @@ uint16_t Volume::expected_retain_chunks() const {
     return 0;
   }
   const StripeGeometry geom =
-      compute_stripe_geometry(_config.size, _config.stripe_size, _config.tier);
+      compute_stripe_geometry(_volume_size, _config.stripe_size, _config.tier);
   const uint64_t dir_bytes =
       stripe_directory_span(_mp_config.enabled, geom.directory_buckets);
   const uint64_t base = geom.base_stripe_size;

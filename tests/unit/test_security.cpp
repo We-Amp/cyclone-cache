@@ -403,7 +403,8 @@ TEST_CASE("Unsized volume open attaches to an existing volume",
   config.size = 0;
   Volume attacher(config);
   REQUIRE(attacher.open().has_value());
-  CHECK(attacher.config().size == size);
+  CHECK(attacher.capacity() == size);
+  CHECK(attacher.config().size == 0);  // still a volume without a size
 }
 
 TEST_CASE("Unsized volume open takes the size from the volume header",

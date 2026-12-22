@@ -849,7 +849,7 @@ TEST_CASE(
   const auto opened = opener.open();
   REQUIRE_FALSE(opened.has_value());
   CHECK(opened.error() == CacheError::InvalidConfiguration);
-  CHECK(opener.config().size == 0);
+  CHECK(opener.capacity() == 0);
   CHECK(std::filesystem::file_size(file) == kClaimed);
 }
 
@@ -910,6 +910,127 @@ TEST_CASE(
     put(*owner, "new");
     owner->stop();
     REQUIRE(other.start().has_value());
+  }
+}
+
+TEST_CASE("reset gate: an unsized volume is unsized at every start",
+          "[reset-gate-spawn][multiprocess][open]") {
+  constexpr size_t kMiB = size_t{1024} * 1024;
+  constexpr uint16_t kMajor = VolumeHeader::kFormatVersionMajor;
+  const bool multi_process = GENERATE(true, false);
+  CAPTURE(multi_process);
+  TempCacheDir tmp;
+  auto owner = make_cache(config_for(multi_process), tmp.path(), kVolSize);
+  REQUIRE(owner->start().has_value());
+  put(*owner, "old");
+  const std::string file = owner->volume_files()[0].file_path;
+  owner->stop();
+  auto other = make_cache(config_for(multi_process), tmp.path(), 0);
+  REQUIRE(other->volume_files()[0].file_path == file);
+  REQUIRE(other->start().has_value());
+  CHECK(other->total_capacity() == kVolSize);
+  other->stop();
+
+  SECTION("another format") {
+    set_format(file, kMajor - 1);
+    const std::string before = file_bytes(file);
+    check_refused(*other, CacheError::IncompatibleVersion);
+    CHECK((file_bytes(file) == before));
+    set_format(file, kMajor);
+    CHECK(other->start().has_value());
+  }
+  SECTION("no file") {
+    std::filesystem::remove(file);
+    check_refused(*other, CacheError::InvalidArgument);
+    CHECK_FALSE(std::filesystem::exists(file));
+    CHECK(other->total_capacity() == 0);
+  }
+  SECTION("a shorter file") {
+    std::filesystem::resize_file(file, kVolSize / 2);
+    const std::string before = file_bytes(file);
+    check_refused(*other, CacheError::Corrupted);
+    CHECK((file_bytes(file) == before));
+  }
+  SECTION("created again with another size or layout") {
+    std::filesystem::remove(file);
+    VolumeConfig volume;
+    volume.path = file;
+    const bool same_stripes = GENERATE(true, false);
+    CAPTURE(same_stripes);
+    volume.size = (same_stripes ? 64 : 130) * kMiB;
+    volume.stripe_size = same_stripes ? 0 : 128 * kMiB;
+    auto created = Cache::create(config_for(multi_process));
+    REQUIRE(created.has_value());
+    Cache& again = **created;
+    REQUIRE(again.add_volume(volume).has_value());
+    REQUIRE(again.volume_files()[0].file_path == file);
+    REQUIRE(again.start().has_value());
+    put(again, "new");
+    const auto stripes = again.stats();
+    if (!same_stripes) {
+      check_refused(*other);
+    } else if (multi_process) {
+      // Beside its owner.
+      REQUIRE(other->start().has_value());
+      CHECK(has(*other, "new"));
+      CHECK_FALSE(has(*other, "old"));
+      put(*other, "other");
+      CHECK(has(again, "other"));
+    } else {
+      again.stop();
+      REQUIRE(other->start().has_value());
+    }
+    if (same_stripes) {
+      CHECK(other->total_capacity() == volume.size);
+      CHECK(other->stats().stripe_count == stripes.stripe_count);
+      CHECK(other->stats().stripe_bytes == stripes.stripe_bytes);
+    }
+    if (again.is_running()) {
+      CHECK(has(again, "new"));
+    }
+    CHECK(std::filesystem::file_size(file) == volume.size);
+  }
+}
+
+TEST_CASE(
+    "reset gate: an unsized volume stays unsized when another volume fails "
+    "the start",
+    "[reset-gate-spawn][multiprocess][open]") {
+  const bool multi_process = GENERATE(true, false);
+  CAPTURE(multi_process);
+  TempCacheDir tmp;
+  std::array<std::string, 2> files;
+  for (size_t i = 0; i < files.size(); ++i) {
+    auto owner =
+        make_cache(config_for(multi_process),
+                   tmp.path("volume" + std::to_string(i) + ".dat"), kVolSize);
+    REQUIRE(owner->start().has_value());
+    files[i] = owner->volume_files()[0].file_path;
+  }
+  auto created = Cache::create(config_for(multi_process));
+  REQUIRE(created.has_value());
+  Cache& other = **created;
+  REQUIRE(other.add_volume(files[0], 0).has_value());
+  REQUIRE(other.add_volume(files[1], 0).has_value());
+  const std::string away = tmp.path("away.dat");
+  std::filesystem::rename(files[1], away);
+  check_refused(other, CacheError::InvalidArgument);
+
+  SECTION("another format") {
+    set_format(files[0], uint16_t{VolumeHeader::kFormatVersionMajor - 1});
+    const std::string before = file_bytes(files[0]);
+    check_refused(other, CacheError::IncompatibleVersion);
+    CHECK((file_bytes(files[0]) == before));
+  }
+  SECTION("no file") {
+    std::filesystem::remove(files[0]);
+    check_refused(other, CacheError::InvalidArgument);
+    CHECK_FALSE(std::filesystem::exists(files[0]));
+  }
+  SECTION("the other volume is back") {
+    std::filesystem::rename(away, files[1]);
+    REQUIRE(other.start().has_value());
+    CHECK(other.total_capacity() == 2 * kVolSize);
   }
 }
 

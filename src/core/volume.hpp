@@ -1832,7 +1832,7 @@ class Volume : public std::enable_shared_from_this<Volume> {
   const VolumeConfig &config() const { return _config; }
   VolumeStats stats() const;
 
-  uint64_t capacity() const { return _config.size; }
+  uint64_t capacity() const { return _volume_size; }
   uint64_t bytes_used() const;
 
   void set_ram_cache(std::shared_ptr<RamCache> cache);
@@ -2003,7 +2003,14 @@ class Volume : public std::enable_shared_from_this<Volume> {
                         size_t count);
 
  private:
-  VolumeConfig _config;
+  // As the caller gave it, for the volume's whole life.  const, so that no
+  // open can turn a volume without a size into one with a size: only the
+  // latter may create, extend or reset its file.
+  const VolumeConfig _config;
+  // The size of the volume: the configured one, or for a volume without one
+  // what the current (or last) open read from the header of the file.  Every
+  // open sets it again.
+  size_t _volume_size = _config.size;
   MultiProcessConfig _mp_config;
   int _fd = -1;
   // This process's write-lock liveness slot on the volume file (issue #32);

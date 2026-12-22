@@ -795,7 +795,9 @@ The check does not depend on the file's name.
 After an upgrade or a resize, such an opener can start before the owner and
 find only the old file, or none. Once the owner is running, create the `Cache`
 again and start that one: `add_volume()` chooses the file, so another `start()`
-of the same `Cache` looks at the old one again.
+of the same `Cache` looks at the old one again. The size is read from the file
+at every `start()`, so the same `Cache` also attaches to a file that its owner
+has created again with another size.
 
 **A start waits a limited time for other openers.** Processes open a volume one
 after the other, and the first one initializes it. After the limit `start()`
