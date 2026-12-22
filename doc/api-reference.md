@@ -81,10 +81,16 @@ Adds a storage volume to the cache.
   if it has another format number. If the volume was created with an explicit
   `stripe_size`, set the same one here
 
+To use a volume that another process owns and whose size you know, set
+`VolumeConfig::attach_only` with that size. `start()` then opens the file of
+that size and layout or fails; it never creates, extends or resets one. See
+[multi-process.md](multi-process.md#attaching-to-a-volume-another-process-owns).
+
 **Returns:**
 - `void` on success
 - `CacheError::IoError` if file cannot be opened
 - `CacheError::InvalidArgument` if size is invalid
+- `CacheError::InvalidConfiguration` if `attach_only` is set without a size
 
 ```cpp
 std::expected<void, CacheError> start();

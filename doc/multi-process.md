@@ -799,6 +799,42 @@ of the same `Cache` looks at the old one again. The size is read from the file
 at every `start()`, so the same `Cache` also attaches to a file that its owner
 has created again with another size.
 
+#### Attaching to a volume another process owns
+
+A process that knows the owner's size can set `VolumeConfig::attach_only`
+instead of leaving the size out:
+
+```cpp
+VolumeConfig volume;
+volume.path = path;         // as the owner gives it
+volume.size = owner_size;   // as the owner gives it; 0 is refused
+volume.attach_only = true;
+```
+
+`start()` opens the file that belongs to this size and layout, not the newest
+one, so an old file that a resize left behind is never taken. Like an open
+without a size it never creates, extends or resets a volume, at any `start()`
+of the same `Cache`; it does not initialize a damaged stripe directory either.
+`stripe_size`, `wrap_retention`, the process mode and `small_tier_percent` have
+to be the owner's. With a small tier, both files must exist. A failed start
+leaves the volume it failed on as it was; volumes it had opened before that
+were open for a moment, with their entries intact.
+
+| `start()` fails with | Meaning |
+|---|---|
+| `NotFound` | No such file, or an empty one: not created yet, or the owner uses another size, `stripe_size`, process mode or file format (each gives another file name). Try again later |
+| `Corrupted` | No valid header, a file shorter than its header says, or a damaged stripe directory. The owner repairs it when it starts |
+| `Timeout` | Another process is still opening the volume (`open_wait_limit`). Try again later |
+| `InvalidConfiguration` | The file records another `wrap_retention`; or, for a file whose content does not fit its name, another process mode or layout |
+| `IncompatibleVersion` | The file has this format's name but records another format number |
+
+Old cache files are the owner's to remove. `start()` refuses `attach_only`
+together with `reclaim_policy` or `gc_superseded_on_start`
+(`InvalidConfiguration`), and `reclaim_cache_files()` removes nothing when a
+cache of its live set has such a volume.
+
+#### Waiting for other openers
+
 **A start waits a limited time for other openers.** Processes open a volume one
 after the other, and the first one initializes it. After the limit `start()`
 fails with `Timeout` and prints the limit and the reason on stderr; it never
@@ -857,8 +893,8 @@ switch (result.error()) {
         break;
     case CacheError::InvalidConfiguration:
         // Invalid multi-process configuration at start()
-        // (or: opened without a size, and the volume's modes or layout
-        // are not this cache's)
+        // (or: opened without a size or with attach_only, and the volume's
+        // modes or layout are not this cache's)
         break;
     default:
         // Standard cache errors

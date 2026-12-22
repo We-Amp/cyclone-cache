@@ -888,6 +888,37 @@ struct VolumeConfig {
   // here.  The file is chosen by add_volume().
   size_t size = 0;
 
+  // For a process that uses a volume another process owns, and knows its size.
+  // With `size` set to the size the owner uses, start() opens the file that
+  // belongs to that size and layout, whatever other cache files lie beside it.
+  // Like an open with size 0 it never creates, extends or resets a volume, at
+  // any start(); it does not initialize a damaged stripe directory either.
+  // Default false: an open with a size creates and resets as needed.
+  //
+  // start() fails with
+  //   - NotFound: no such file, or an empty one.  The owner has not created it
+  //     yet, or uses another size, stripe_size, process mode or cache file
+  //     format: each of these gives another file name.
+  //   - Corrupted: no valid header, a file shorter than its header says, or a
+  //     damaged stripe directory.
+  //   - Timeout: another process is opening the volume and did not finish
+  //     within CacheConfig::open_wait_limit.
+  //   - InvalidConfiguration: the file records another eviction mode
+  //     (wrap_retention), process mode or layout.
+  //   - IncompatibleVersion: the file records another format number.
+  // The last two are for a file whose content does not fit its name, except
+  // the eviction mode, which is not part of the name.  Try start() again after
+  // NotFound and Timeout.
+  //
+  // Needs a size: add_volume() refuses attach_only with size 0
+  // (InvalidConfiguration).  With a small tier, give the total size and
+  // small_tier_percent of the owner; both files must exist.  Old cache files
+  // are the owner's to remove: start() refuses attach_only together with
+  // reclaim_policy or gc_superseded_on_start (InvalidConfiguration), and
+  // reclaim_cache_files() removes nothing when a cache of its live set has
+  // such a volume.
+  bool attach_only = false;
+
   // Which tier this volume serves.  kDefault volumes participate in the
   // hash routing used by Tier::kDefault operations; the (at most one)
   // kSmall volume exclusively serves Tier::kSmall operations.  Normally set
@@ -935,7 +966,7 @@ struct VolumeConfig {
   // Version compatibility behavior
   // If true (default): automatically reset/purge cache on version mismatch
   // If false: return IncompatibleVersion error instead
-  // (An open with size 0 never resets a volume; see size.)
+  // (An open with size 0 or attach_only never resets a volume; see there.)
   bool auto_reset_on_incompatible = true;
 
   // Unlink superseded alternates on write (default ON).  Re-recording an
@@ -966,8 +997,9 @@ struct VolumeConfig {
   // header, and an open whose mode disagrees with the file goes through the
   // same live-peer reset gate as a format change (refused while a peer holds
   // the file, a cold reset otherwise, IncompatibleVersion with
-  // auto_reset_on_incompatible off).  An open without a size is refused with
-  // InvalidConfiguration instead.  All processes sharing a cache must
+  // auto_reset_on_incompatible off).  An open without a size or with
+  // attach_only is refused with InvalidConfiguration instead.  All processes
+  // sharing a cache must
   // therefore use the same setting.  A volume created by an earlier build
   // whose default was flush records flush, so the first default open by this
   // build resets it cold.  Normally set from CacheConfig::wrap_retention.

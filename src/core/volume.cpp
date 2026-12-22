@@ -2843,7 +2843,7 @@ std::optional<VolumeHeader> peek_header(const std::string& path,
 }  // namespace
 
 uint64_t Volume::initialization_bytes() const {
-  if (_config.size != 0) {
+  if (!attaches()) {
     if (!stripe_geometry_fits(_config.size, _config.stripe_size,
                               _mp_config.enabled, _config.tier)) {
       return 0;  // open() refuses it
@@ -2906,11 +2906,10 @@ std::expected<void, CacheError> Volume::open() {
   // the same volume file concurrently.  O_EXCL ensures only one process
   // creates the file; others see EEXIST and open the existing file.
   bool created_new = false;
-  if (_config.size == 0) {
-    // Unsized: attach to an existing volume and take its size from the file.
-    // Never create the file here -- the open would fail on the zero size
-    // anyway, and an empty file left at the volume's name would get in the
-    // way of the process that creates and sizes the volume.
+  if (attaches()) {
+    // Attach to an existing volume and take its size from the file.
+    // Never create the file here: an empty file left at the volume's name
+    // would get in the way of the process that creates and sizes the volume.
 #ifdef _WIN32
     _fd = open_volume_fd(_config.path, /*create=*/false,
                          /*exclusive=*/false);
@@ -2919,6 +2918,9 @@ std::expected<void, CacheError> Volume::open() {
                        O_RDWR | CYCLONE_NOINHERIT | CYCLONE_VOLUME_OPEN_GUARD);
 #endif
     if (_fd < 0 && errno == ENOENT) {
+      if (_config.attach_only) {
+        return make_unexpected(CacheError::NotFound);
+      }
       // No volume to attach to.  Report what the creating open reported
       // before, without creating the file: a missing file in an existing
       // directory is the zero size (InvalidArgument), a missing directory
@@ -3052,54 +3054,57 @@ constexpr const char* kOtherLayout =
     "its layout is not the one this cache derives; use the stripe_size and the "
     "library version of the process that created it";
 
-std::expected<void, CacheError> refuse_unsized(
-    const std::string& path, const std::string& reason,
+std::expected<void, CacheError> refuse_attach(
+    const VolumeConfig& config, const std::string& reason,
     CacheError error = CacheError::InvalidConfiguration) {
-  std::fprintf(stderr,
-               "cyclone: not using volume %s, opened without a size: %s\n",
-               path.c_str(), reason.c_str());
+  std::fprintf(stderr, "cyclone: not using volume %s, opened %s: %s\n",
+               config.path.c_str(),
+               config.size == 0 ? "without a size" : "to attach only",
+               reason.c_str());
   return make_unexpected(error);
 }
 
 }  // namespace
 
-// An unsized opener never resets a volume, whether or not a peer is live (one
-// of another format is refused before this).  It did not choose the file (the
-// resolver did), so a mismatch means its settings are wrong, not the volume: a
-// reset would empty the cache of an owner that is only restarting, and keep
-// that owner out while this opener runs.  Nor does it attach with another
-// layout than the volume's, in either process mode: it would place its entries
-// and directories over the owner's.  So its layout has to be the recorded one,
-// and a volume that records none is refused.
-std::expected<void, CacheError> Volume::check_unsized_open(
+// An opener that attaches (unsized, or attach_only) never resets a volume,
+// whether or not a peer is live (one of another format is refused before
+// this).  The file is another process's, so a mismatch means this opener's
+// settings are wrong, not the volume: a reset would empty the cache of an
+// owner that is only restarting, and keep that owner out while this opener
+// runs.  Nor does it attach with another layout than the volume's, in either
+// process mode: it would place its entries and directories over the owner's.
+// So its layout has to be the recorded one, and a volume that records none is
+// refused.
+std::expected<void, CacheError> Volume::check_attach(
     const VolumeHeader& header) const {
   if ((header.mmap_directory != 0) != _mp_config.enabled) {
-    return refuse_unsized(
-        _config.path, header.mmap_directory != 0
-                          ? "it is a multi-process volume and this cache is "
-                            "configured for a single process"
-                          : "it is a single-process volume and this cache is "
-                            "configured for multiple processes");
+    return refuse_attach(
+        _config, header.mmap_directory != 0
+                     ? "it is a multi-process volume and this cache is "
+                       "configured for a single process"
+                     : "it is a single-process volume and this cache is "
+                       "configured for multiple processes");
   }
   if ((header.retain_chunks != 0) != _config.wrap_retention) {
-    return refuse_unsized(
-        _config.path, header.retain_chunks != 0
-                          ? "it was created with wrap_retention on and this "
-                            "cache has it off"
-                          : "it was created with wrap_retention off and this "
-                            "cache has it on");
+    return refuse_attach(
+        _config, header.retain_chunks != 0
+                     ? "it was created with wrap_retention on and this "
+                       "cache has it off"
+                     : "it was created with wrap_retention off and this "
+                       "cache has it on");
   }
   if (header.layout_fingerprint == 0) {
-    return refuse_unsized(_config.path, "it does not record its layout");
+    return refuse_attach(_config, "it does not record its layout");
   }
-  const StripeGeometry mine =
-      compute_stripe_geometry(static_cast<size_t>(header.volume_size),
-                              _config.stripe_size, _config.tier);
+  const StripeGeometry mine = compute_stripe_geometry(
+      _config.size != 0 ? _config.size
+                        : static_cast<size_t>(header.volume_size),
+      _config.stripe_size, _config.tier);
   if (header.layout_fingerprint !=
           layout_fingerprint(mine, _mp_config.enabled) ||
       header.stripe_count != mine.num_stripes ||
       header.directory_buckets != mine.directory_buckets) {
-    return refuse_unsized(_config.path, kOtherLayout);
+    return refuse_attach(_config, kOtherLayout);
   }
   return {};
 }
@@ -3124,17 +3129,21 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
     created_new = false;
   }
 
-  const bool unsized = _config.size == 0;
-  if (unsized && st.st_size > 0) {
+  const bool attach = attaches();
+  if (_config.attach_only && st.st_size == 0) {
+    // Its creator has not come to the init lock yet, or died before it did.
+    return make_unexpected(CacheError::NotFound);
+  }
+  if (attach && st.st_size > 0) {
     // The volume's size is the one its creator recorded, not the length of
     // the file: the layout and the memory for the directories follow from it.
     // A file without a valid header, or shorter than it says, is not a volume
-    // to attach to, and an opener without a size has no layout to give it.
+    // to attach to, and this opener does not give it a layout.
     const auto header = read_header();
     // First: what the other fields of another format mean is not known.
     if (header && !header->is_compatible()) {
-      return refuse_unsized(
-          _config.path,
+      return refuse_attach(
+          _config,
           "its format number is " +
               std::to_string(header->format_version_major) +
               " and this library uses " +
@@ -3143,16 +3152,14 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
     }
     if (!header || header->volume_size <= VolumeHeader::kSize ||
         header->volume_size > static_cast<uint64_t>(st.st_size)) {
-      std::fprintf(stderr,
-                   "cyclone: not using volume %s, opened without a size: it "
-                   "has no valid volume header, or is shorter than its header "
-                   "says\n",
-                   _config.path.c_str());
-      return make_unexpected(CacheError::Corrupted);
+      return refuse_attach(_config,
+                           "it has no valid volume header, or is shorter than "
+                           "its header says",
+                           CacheError::Corrupted);
     }
     // Before anything is sized from the header: nothing is allocated, mapped
     // or read for a volume this opener does not match.
-    if (auto checked = check_unsized_open(*header); !checked) {
+    if (auto checked = check_attach(*header); !checked) {
       return checked;
     }
     _volume_size = static_cast<size_t>(header->volume_size);
@@ -3177,7 +3184,7 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
   } else {
     auto header_result = read_header();
     if (!header_result) {
-      if (unsized) {  // it was readable above; never reset
+      if (attach) {  // it was readable above; never reset
         return make_unexpected(header_result.error());
       }
       // No valid header - treat as incompatible (new or corrupted file)
@@ -3260,10 +3267,10 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
       if (!header.is_compatible() || geometry_mismatch ||
           directory_version_mismatch || mode_mismatch ||
           process_mode_mismatch) {
-        // An unsized opener never resets.  check_unsized_open has compared
+        // An opener that attaches never resets.  check_attach has compared
         // most of this by now; the directories' version is left.
-        if (unsized) {
-          return refuse_unsized(_config.path, kOtherLayout);
+        if (attach) {
+          return refuse_attach(_config, kOtherLayout);
         }
         if (!_config.auto_reset_on_incompatible) {
           return make_unexpected(CacheError::IncompatibleVersion);
@@ -3365,14 +3372,14 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
   }
 
   // Extending and resetting a file start here and nowhere else, and only for
-  // an opener that was given a size, whatever the checks above concluded.
-  if (unsized &&
+  // an opener that does not just attach, whatever the checks above concluded.
+  if (attach &&
       (needs_reset || static_cast<uint64_t>(st.st_size) < _volume_size)) {
     if (holding_exclusive) {
       unlock_lifetime(_fd);
     }
-    return refuse_unsized(_config.path, "it would have to be initialized",
-                          CacheError::Corrupted);
+    return refuse_attach(_config, "it would have to be initialized",
+                         CacheError::Corrupted);
   }
 
   // Pre-allocate the file to the configured size.  On POSIX this uses
@@ -3909,6 +3916,27 @@ std::expected<void, CacheError> Volume::init_stripes(bool exclusive) {
 
   // Determine if we should use mmap'd directories
   bool use_mmap_dir = _mp_config.enabled;
+
+  // An attach-only opener does not initialize a stripe's directory either.
+  // All are looked at first: the steps below can write to the file.
+  if (_config.attach_only && use_mmap_dir) {
+    for (size_t i = 0; i < num_stripes; ++i) {
+      auto region = _mapped_file->map_region(
+          VolumeHeader::kSize + (uint64_t{i} * base_stripe_size),
+          MmapDirectory::required_size(geom.directory_buckets),
+          MappedFile::MapMode::ReadWrite);
+      if (!region) {
+        return make_unexpected(CacheError::IoError);
+      }
+      const auto dir = MmapDirectory::open(*region);
+      const bool usable = dir && dir->bucket_count() == geom.directory_buckets;
+      _mapped_file->unmap_region(*region);
+      if (!usable) {
+        return refuse_attach(_config, "a stripe directory in it is damaged",
+                             CacheError::Corrupted);
+      }
+    }
+  }
 
   // Claim this process's write-lock liveness slot on the volume file (issue
   // #32) before any stripe can take the write lock, so a peer can tell our

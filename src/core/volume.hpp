@@ -2834,10 +2834,14 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // different MmapDirectory::kVersion (pread through _fd; no mapping).
   [[nodiscard]] bool has_foreign_directory_version() const;
 
-  // For an open without a size: whether this volume has the process mode, the
+  // Whether this opener only attaches: it never creates, extends or resets.
+  [[nodiscard]] bool attaches() const {
+    return _config.size == 0 || _config.attach_only;
+  }
+  // For an opener that attaches: whether this volume has the process mode, the
   // eviction mode and exactly the layout that `header`, a compatible one,
   // records.  Pure arithmetic; prints the reason of a refusal.
-  [[nodiscard]] std::expected<void, CacheError> check_unsized_open(
+  [[nodiscard]] std::expected<void, CacheError> check_attach(
       const VolumeHeader &header) const;
 
   // Crash recovery for a writer that died INSIDE the wrap-intent window: its
