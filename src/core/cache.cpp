@@ -357,15 +357,15 @@ struct Cache::Impl {
   std::atomic<uint64_t> lock_degraded_opens{0};
 
   // The open volumes as reclaim_directory() takes them; nullopt when the
-  // file of one is not known, in which case nothing may be removed.  The
-  // caller holds the gate.
+  // file of one is not known or belongs to another process (attach_only), in
+  // which case nothing may be removed.  The caller holds the gate.
   [[nodiscard]] std::optional<std::vector<ReclaimLiveVolume>>
   reclaim_live_volumes() const {
     std::vector<ReclaimLiveVolume> live;
     live.reserve(volumes.size());
     for (size_t i = 0; i < volumes.size(); ++i) {
       const Volume &volume = *volumes[i];
-      if (!volume.is_open()) {
+      if (!volume.is_open() || volume.config().attach_only) {
         return std::nullopt;
       }
       ReclaimLiveVolume entry;
@@ -558,6 +558,15 @@ std::expected<void, CacheError> Cache::add_volume(const VolumeConfig &config) {
     return make_unexpected(CacheError::Busy);
   }
 
+  // Which file to attach to follows from the size.  Without one the newest
+  // file would be taken, which attach_only promises not to do.  And without
+  // multi-process mode the directories are not shared: this cache would not
+  // see the owner's entries and would write over them.
+  if (config.attach_only &&
+      (config.size == 0 || !_impl->config.multi_process_config.enabled)) {
+    return make_unexpected(CacheError::InvalidConfiguration);
+  }
+
   // Small-object tier carve-out: when configured, the FIRST added default
   // volume is split into a default volume (remainder) and a physically
   // separate small volume at "<path>.small".  Each volume is its own file
@@ -748,6 +757,15 @@ std::expected<void, CacheError> Cache::start() {
   // Two ways to ask for old files to be removed, with different rules.
   if (_impl->config.gc_superseded_on_start &&
       _impl->config.reclaim_policy != ReclaimPolicy::kOff) {
+    return make_unexpected(CacheError::InvalidConfiguration);
+  }
+
+  // The files beside a volume this cache only attaches to are its owner's.
+  if ((_impl->config.gc_superseded_on_start ||
+       _impl->config.reclaim_policy != ReclaimPolicy::kOff) &&
+      std::ranges::any_of(_impl->volumes, [](const auto &volume) {
+        return volume->config().attach_only;
+      })) {
     return make_unexpected(CacheError::InvalidConfiguration);
   }
 

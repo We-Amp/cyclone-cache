@@ -513,6 +513,15 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **A process can attach to a cache that another process owns without ever
+  creating or resetting it.** Set `VolumeConfig::attach_only` (off by default;
+  C++ only, multi-process mode only) together with the owner's size: `start()` opens exactly the file of
+  that size and layout, also when an older one of another size lies beside it.
+  It fails with `NotFound` when there is no such file yet, `Corrupted` when the
+  file is damaged, `Timeout` when another process is still opening it,
+  `InvalidConfiguration` when its modes or layout differ, and
+  `IncompatibleVersion` for another format number. Such a cache does not remove
+  old cache files either.
 - **Old cache files can be removed automatically.** An upgrade that changes
   the cache file format, or a change of the cache size, starts a new file and
   left the old one on disk for good. With `CacheConfig::reclaim_policy =

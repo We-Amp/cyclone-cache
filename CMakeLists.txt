@@ -231,6 +231,7 @@ if(CYCLONE_BUILD_TESTS)
     tests/integration/test_max_object_size.cpp
     tests/integration/test_write_handle_volume_lifetime.cpp
     tests/integration/test_reset_gate_spawn.cpp
+    tests/integration/test_attach_only.cpp
     tests/integration/test_readahead.cpp
     tests/integration/test_wrap_retention.cpp
     tests/integration/test_publish_after_snapshot.cpp

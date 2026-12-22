@@ -38,7 +38,9 @@ struct ReclaimedFile {
 };
 
 // The caches whose files must stay.  Every cache in it must be started: with
-// one that is not, its files are not known and nothing is removed.
+// one that is not, its files are not known and nothing is removed.  Nor is
+// anything with a cache that has a volume with VolumeConfig::attach_only: the
+// files there are another process's to remove.
 struct LiveSet {
   std::vector<const Cache *> caches;
   // True: no cache outside `caches` uses the directory (in this process or
