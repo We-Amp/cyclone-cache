@@ -559,8 +559,11 @@ std::expected<void, CacheError> Cache::add_volume(const VolumeConfig &config) {
   }
 
   // Which file to attach to follows from the size.  Without one the newest
-  // file would be taken, which attach_only promises not to do.
-  if (config.attach_only && config.size == 0) {
+  // file would be taken, which attach_only promises not to do.  And without
+  // multi-process mode the directories are not shared: this cache would not
+  // see the owner's entries and would write over them.
+  if (config.attach_only &&
+      (config.size == 0 || !_impl->config.multi_process_config.enabled)) {
     return make_unexpected(CacheError::InvalidConfiguration);
   }
 

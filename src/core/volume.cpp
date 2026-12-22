@@ -3050,6 +3050,8 @@ std::expected<void, CacheError> Volume::open() {
 
 namespace {
 
+constexpr const char* kDamagedDirectory = "a stripe directory in it is damaged";
+
 constexpr const char* kOtherLayout =
     "its layout is not the one this cache derives; use the stripe_size and the "
     "library version of the process that created it";
@@ -3096,14 +3098,18 @@ std::expected<void, CacheError> Volume::check_attach(
   if (header.layout_fingerprint == 0) {
     return refuse_attach(_config, "it does not record its layout");
   }
-  const StripeGeometry mine = compute_stripe_geometry(
-      _config.size != 0 ? _config.size
-                        : static_cast<size_t>(header.volume_size),
-      _config.stripe_size, _config.tier);
-  if (header.layout_fingerprint !=
-          layout_fingerprint(mine, _mp_config.enabled) ||
-      header.stripe_count != mine.num_stripes ||
-      header.directory_buckets != mine.directory_buckets) {
+  const auto gives_layout = [&](size_t size) {
+    const StripeGeometry geom =
+        compute_stripe_geometry(size, _config.stripe_size, _config.tier);
+    return header.layout_fingerprint ==
+               layout_fingerprint(geom, _mp_config.enabled) &&
+           header.stripe_count == geom.num_stripes &&
+           header.directory_buckets == geom.directory_buckets;
+  };
+  // The recorded size too: the volume is sized from it, so a header must not
+  // claim one that its own layout does not follow from.
+  if (!gives_layout(static_cast<size_t>(header.volume_size)) ||
+      (_config.size != 0 && !gives_layout(_config.size))) {
     return refuse_attach(_config, kOtherLayout);
   }
   return {};
@@ -3932,8 +3938,7 @@ std::expected<void, CacheError> Volume::init_stripes(bool exclusive) {
       const bool usable = dir && dir->bucket_count() == geom.directory_buckets;
       _mapped_file->unmap_region(*region);
       if (!usable) {
-        return refuse_attach(_config, "a stripe directory in it is damaged",
-                             CacheError::Corrupted);
+        return refuse_attach(_config, kDamagedDirectory, CacheError::Corrupted);
       }
     }
   }
@@ -3995,6 +4000,11 @@ std::expected<void, CacheError> Volume::init_stripes(bool exclusive) {
         if (!exclusive && MmapDirectory::is_foreign_version(*dir_region)) {
           _mapped_file->unmap_region(*dir_region);
           return make_unexpected(CacheError::IncompatibleVersion);
+        }
+        if (_config.attach_only) {  // damaged since the look above
+          _mapped_file->unmap_region(*dir_region);
+          return refuse_attach(_config, kDamagedDirectory,
+                               CacheError::Corrupted);
         }
         // Initialize new directory
         auto new_dir = MmapDirectory::init(*dir_region, geom.directory_buckets);

@@ -906,17 +906,21 @@ struct VolumeConfig {
   //   - InvalidConfiguration: the file records another eviction mode
   //     (wrap_retention), process mode or layout.
   //   - IncompatibleVersion: the file records another format number.
-  // The last two are for a file whose content does not fit its name, except
-  // the eviction mode, which is not part of the name.  Try start() again after
-  // NotFound and Timeout.
+  //   - VolumeFileRefused: what has the volume's name is not a plain file the
+  //     owner may have (a symbolic link, for example); see owner.
+  // InvalidConfiguration and IncompatibleVersion are for a file whose content
+  // does not fit its name, except the eviction mode, which is not part of the
+  // name.  Try start() again after NotFound and Timeout.
   //
-  // Needs a size: add_volume() refuses attach_only with size 0
-  // (InvalidConfiguration).  With a small tier, give the total size and
-  // small_tier_percent of the owner; both files must exist.  Old cache files
-  // are the owner's to remove: start() refuses attach_only together with
-  // reclaim_policy or gc_superseded_on_start (InvalidConfiguration), and
-  // reclaim_cache_files() removes nothing when a cache of its live set has
-  // such a volume.
+  // Needs multi-process mode (CacheConfig::set_multi_process) and a size:
+  // without either add_volume() refuses attach_only (InvalidConfiguration).
+  // Only in that mode do processes share a volume's entries; in any other this
+  // cache would not see the owner's and would write over them.  With a small
+  // tier, give the total size and small_tier_percent of the owner; both files
+  // must exist.  Old cache files are the owner's to remove: start() refuses
+  // attach_only together with reclaim_policy or gc_superseded_on_start
+  // (InvalidConfiguration), and reclaim_cache_files() removes nothing when a
+  // cache of its live set has such a volume.
   bool attach_only = false;
 
   // Which tier this volume serves.  kDefault volumes participate in the

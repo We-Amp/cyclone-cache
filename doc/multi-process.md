@@ -811,6 +811,10 @@ volume.size = owner_size;   // as the owner gives it; 0 is refused
 volume.attach_only = true;
 ```
 
+Both processes have to use multi-process mode: only then do they share the
+volume's entries. `add_volume()` refuses `attach_only` without that mode, and
+without a size (`InvalidConfiguration`).
+
 `start()` opens the file that belongs to this size and layout, not the newest
 one, so an old file that a resize left behind is never taken. Like an open
 without a size it never creates, extends or resets a volume, at any `start()`
@@ -827,6 +831,7 @@ were open for a moment, with their entries intact.
 | `Timeout` | Another process is still opening the volume (`open_wait_limit`). Try again later |
 | `InvalidConfiguration` | The file records another `wrap_retention`; or, for a file whose content does not fit its name, another process mode or layout |
 | `IncompatibleVersion` | The file has this format's name but records another format number |
+| `VolumeFileRefused` | What has the volume's name is not a plain file the owner may have, for example a symbolic link |
 
 Old cache files are the owner's to remove. `start()` refuses `attach_only`
 together with `reclaim_policy` or `gc_superseded_on_start`

@@ -54,7 +54,8 @@ CacheConfig config_for(bool multi_process = true) {
 std::unique_ptr<Cache> make_cache(const std::string& path, size_t size,
                                   bool attach_only,
                                   const CacheConfig& config = config_for(),
-                                  bool auto_reset = true) {
+                                  bool auto_reset = true,
+                                  size_t stripe_size = 0) {
   auto cache = Cache::create(config);
   REQUIRE(cache.has_value());
   VolumeConfig volume;
@@ -62,6 +63,7 @@ std::unique_ptr<Cache> make_cache(const std::string& path, size_t size,
   volume.size = size;
   volume.attach_only = attach_only;
   volume.auto_reset_on_incompatible = auto_reset;
+  volume.stripe_size = stripe_size;
   REQUIRE((*cache)->add_volume(volume).has_value());
   return std::move(*cache);
 }
@@ -81,8 +83,10 @@ bool has(Cache& cache, const std::string& name) {
 // A volume with the entry `key`, that nobody has open.  Returns its file.
 std::string create_volume(const std::string& path, size_t size,
                           const std::string& key,
-                          const CacheConfig& config = config_for()) {
-  auto owner = make_cache(path, size, /*attach_only=*/false, config);
+                          const CacheConfig& config = config_for(),
+                          size_t stripe_size = 0) {
+  auto owner = make_cache(path, size, /*attach_only=*/false, config,
+                          /*auto_reset=*/true, stripe_size);
   REQUIRE(owner->start().has_value());
   put(*owner, key);
   owner->stop();
@@ -250,7 +254,7 @@ TEST_CASE("attach only: a volume it cannot use is left as it is",
   }
   SECTION("another process mode, given by its full name") {
     error = CacheError::InvalidConfiguration;
-    config = config_for(false);
+    owner_config = config_for(false);
     open_path.clear();
   }
   SECTION("another size, given by its full name") {
@@ -265,6 +269,34 @@ TEST_CASE("attach only: a volume it cannot use is left as it is",
                  open_path.empty() ? kSize : size, true, config, auto_reset);
   REQUIRE(cache->volume_files()[0].file_path == file);
   check_refused(*cache, tmp.dir(), error);
+}
+
+TEST_CASE("attach only: a header cannot claim a size its layout is not of",
+          "[attach][multiprocess][open]") {
+  TempCacheDir tmp;
+  const bool explicit_stripes = GENERATE(false, true);
+  CAPTURE(explicit_stripes);
+  const size_t stripe_size = explicit_stripes ? 128 * kMiB : 0;
+  // More stripes than the volume has, in a file long enough for them.  The
+  // explicit ones stay equally large (two become three), so that nothing but
+  // their number and the size differs.
+  const size_t size = (explicit_stripes ? 257 : 10) * kMiB;
+  const uint64_t claimed = (explicit_stripes ? 385 : 50) * kMiB;
+  const std::string file =
+      create_volume(tmp.path(), size, "key", config_for(), stripe_size);
+  auto cache = make_cache(tmp.path(), size, true, config_for(),
+                          /*auto_reset=*/true, stripe_size);
+  REQUIRE(cache->start().has_value());
+  CHECK(has(*cache, "key"));
+  cache->stop();
+
+  fs::resize_file(file, claimed);
+  std::string bytes;
+  for (size_t i = 0; i < sizeof(claimed); ++i) {
+    bytes.push_back(static_cast<char>((claimed >> (8 * i)) & 0xFF));
+  }
+  overwrite(file, offsetof(VolumeHeader, volume_size), bytes);
+  check_refused(*cache, tmp.dir(), CacheError::InvalidConfiguration);
 }
 
 namespace {
@@ -347,13 +379,17 @@ TEST_CASE("attach only: both files of a small tier must be there",
   CHECK(has(*cache, "key"));
 }
 
-TEST_CASE("attach only: needs a size", "[attach][open]") {
+TEST_CASE("attach only: needs a size and multi-process mode",
+          "[attach][open]") {
   TempCacheDir tmp;
-  create_volume(tmp.path(), kSize, "key");
-  auto cache = Cache::create(config_for());
+  const bool multi_process = GENERATE(true, false);
+  CAPTURE(multi_process);
+  create_volume(tmp.path(), kSize, "key", config_for(multi_process));
+  auto cache = Cache::create(config_for(multi_process));
   REQUIRE(cache.has_value());
   VolumeConfig volume;
   volume.path = tmp.path();
+  volume.size = multi_process ? 0 : kSize;
   volume.attach_only = true;
   const auto added = (*cache)->add_volume(volume);
   REQUIRE_FALSE(added.has_value());

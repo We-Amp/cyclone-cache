@@ -515,7 +515,7 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 - **A process can attach to a cache that another process owns without ever
   creating or resetting it.** Set `VolumeConfig::attach_only` (off by default;
-  C++ only) together with the owner's size: `start()` opens exactly the file of
+  C++ only, multi-process mode only) together with the owner's size: `start()` opens exactly the file of
   that size and layout, also when an older one of another size lies beside it.
   It fails with `NotFound` when there is no such file yet, `Corrupted` when the
   file is damaged, `Timeout` when another process is still opening it,
