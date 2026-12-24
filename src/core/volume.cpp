@@ -806,6 +806,21 @@ LockResult lock_lifetime_shared(int fd) {
 #endif
 }
 
+// Drop a held EXCLUSIVE lifetime probe WITHOUT taking the shared lock (used on
+// error paths, and on Windows before taking the shared lock).
+void unlock_lifetime(int fd) {
+#ifdef _WIN32
+  HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
+  if (handle == INVALID_HANDLE_VALUE) {
+    return;
+  }
+  OVERLAPPED ov = lock_overlapped(kLifetimeLockByte);
+  UnlockFileEx(handle, 0, 1, 0, &ov);
+#else
+  (void)ofd_lock(fd, F_OFD_SETLK, F_UNLCK, kLifetimeLockByte);
+#endif
+}
+
 // Does another open volume hold the lifetime lock?  For the warning in
 // open_locked only.  Called under the init lock, before this volume takes its
 // own.
@@ -835,21 +850,6 @@ bool lifetime_held_by_another(int fd) {
 #else
   (void)fd;
   return false;
-#endif
-}
-
-// Drop a held EXCLUSIVE lifetime probe WITHOUT taking the shared lock (used on
-// error paths, and on Windows before taking the shared lock).
-void unlock_lifetime(int fd) {
-#ifdef _WIN32
-  HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
-  if (handle == INVALID_HANDLE_VALUE) {
-    return;
-  }
-  OVERLAPPED ov = lock_overlapped(kLifetimeLockByte);
-  UnlockFileEx(handle, 0, 1, 0, &ov);
-#else
-  (void)ofd_lock(fd, F_OFD_SETLK, F_UNLCK, kLifetimeLockByte);
 #endif
 }
 
