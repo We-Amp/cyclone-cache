@@ -65,6 +65,10 @@
 //                                   tear    the F6 reservation->pwrite gate
 //                                   filled  Volume::CarrySeam::kFilled
 //                                 Exit 1 if the step was never reached.
+//   fill <path> <size-bytes>      open a Volume (multi-process) and write one
+//                                 document; say READY inside its fill, with
+//                                 the cross-process write lock held, and
+//                                 stay there until killed or released.
 //   borrow <raw-path> <size-bytes> <key>...
 //                                 open a Cache (multi-process, 600 s lease),
 //                                 take a disk borrow of every key, say READY
@@ -449,6 +453,32 @@ int run_carry(const char* path, unsigned long long size, const char* step,
   Volume::s_write_tear_gate_for_test = nullptr;
   Volume::s_writer_seam_for_test = nullptr;
   say("ERR step never reached");
+  return 1;
+}
+
+int run_fill(const char* path, unsigned long long size) {
+  cyclone::VolumeConfig config;
+  config.path = path;
+  config.size = static_cast<size_t>(size);
+  cyclone::MultiProcessConfig mp;
+  mp.set_enabled(true).set_process_index(0).set_total_processes(1);
+  cyclone::Volume volume(config, mp);
+  if (auto opened = volume.open(); !opened.has_value()) {
+    say("ERR " + std::to_string(static_cast<int>(opened.error())));
+    return 1;
+  }
+  cyclone::Volume::s_write_tear_gate_for_test = [](uint64_t, uint64_t) {
+    say("READY");
+    wait_for_release();
+    std::_Exit(0);
+  };
+  const std::vector<std::byte> content(1024, std::byte{0x5A});
+  auto wh = volume.write_sync(cyclone::CacheKey("fill"), content.size());
+  if (wh.has_value()) {
+    [[maybe_unused]] const auto wrote = wh->write_sync(content);
+    [[maybe_unused]] const auto closed = wh->close_sync();
+  }
+  say("ERR fill never reached");
   return 1;
 }
 
@@ -896,6 +926,9 @@ int main(int argc, char** argv) {
   if (argc >= 5 && std::strcmp(argv[1], "borrow") == 0) {
     return run_borrow(argv[2], std::strtoull(argv[3], nullptr, 10), argc - 4,
                       argv + 4);
+  }
+  if (argc >= 4 && std::strcmp(argv[1], "fill") == 0) {
+    return run_fill(argv[2], std::strtoull(argv[3], nullptr, 10));
   }
   if (argc >= 7 && std::strcmp(argv[1], "seam") == 0) {
     return run_seam(argv[2], std::strtoull(argv[3], nullptr, 10),
