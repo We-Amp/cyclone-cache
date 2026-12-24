@@ -463,8 +463,8 @@ TEST_CASE("A live Volume can be renamed and deleted by path",
   REQUIRE(MoveFileExW(original.wstring().c_str(), aside.wstring().c_str(), 0) !=
           0);
   if (DeleteFileW(aside.wstring().c_str()) == 0) {
-    // Windows 10 refuses to delete any file that is still mapped, with this
-    // error.  Missing delete sharing would be ERROR_SHARING_VIOLATION.
+    // On Windows 10, DeleteFileW refuses a file that is still mapped, with
+    // this error.  Missing delete sharing would be ERROR_SHARING_VIOLATION.
     const DWORD error = GetLastError();
     REQUIRE(error == ERROR_ACCESS_DENIED);
   }

@@ -648,8 +648,6 @@ TEST_CASE("A document damaged on disk is not served after a reopen",
 
 TEST_CASE("A damaged last-access time is limited to a valid range",
           "[multiprocess][alternate]") {
-  // The field lies outside the document checksum, so a damaged value reaches
-  // the callers of the alternate enumeration.
   using std::chrono::milliseconds;
   using std::chrono::system_clock;
   const int64_t latest =
