@@ -639,6 +639,7 @@ struct SeamReset {
     Volume::s_reclaim_hook_for_test.store(nullptr);
     Volume::s_reclaim_fs_magic_for_test.store(0);
     Volume::s_shared_lock_failures_for_test.store(0);
+    Volume::s_init_lock_failures_for_test.store(0);
     Volume::s_reclaim_dir_hook_for_test.store(nullptr);
   }
 };
@@ -1413,6 +1414,53 @@ TEST_CASE("start() on a lifetime lock call that fails", "[reclaim][retry]") {
     CHECK(opens_so_far() - before == 1);
     CHECK(cache->stats().lock_degraded_opens == 0);
     CHECK(cache->stats().volumes_with_degraded_reset_gate == 1);
+  }
+}
+
+TEST_CASE("An unclear error on the init lock is not an open without it",
+          "[reclaim][lock]") {
+  const SeamReset reset;
+  TempCacheDir dir("initlock");
+  auto cache = make_cache(dir.path());
+  const auto fail = [](int error, int times) {
+    Volume::s_init_lock_errno_for_test.store(error);
+    Volume::s_init_lock_failures_for_test.store(times);
+  };
+
+  SECTION("a passing ENOLCK does not get past the opener that holds it") {
+    // The opener has to wait for the holder, not to take another kind of lock.
+    {
+      std::ofstream(utf8_to_path(live_name(dir.path()))) << "";
+    }
+    HeldLock opener(live_name(dir.path()), kInitByte, F_WRLCK);
+    REQUIRE(opener.held());
+    VolumeConfig config;
+    config.path = live_name(dir.path());
+    config.size = kLiveSize;
+    Volume volume(config);
+    volume.set_open_wait(std::chrono::steady_clock::now(),
+                         std::chrono::milliseconds(0));
+    fail(ENOLCK, 1);
+    CHECK_FALSE(volume.open().has_value());
+    CHECK(volume.last_open_retry() == Volume::OpenRetry::kAmbiguousLock);
+    CHECK(fs::file_size(utf8_to_path(live_name(dir.path()))) == 0);
+    opener.release();
+    CHECK(volume.open().has_value());
+  }
+  SECTION("a passing ENOLCK is retried") {
+    fail(ENOLCK, 5);
+    REQUIRE(cache->start().has_value());
+    CHECK(cache->stats().lock_degraded_opens == 0);
+  }
+  SECTION("a lasting one takes the other lock on the last attempt") {
+    fail(GENERATE_COPY(ENOLCK, EPERM, ENOSYS), 1000);
+    REQUIRE(cache->start().has_value());
+    CHECK(cache->stats().lock_degraded_opens == 1);
+  }
+  SECTION("proof that there are no such locks opens at once, uncounted") {
+    fail(ENOTSUP, 1);
+    REQUIRE(cache->start().has_value());
+    CHECK(cache->stats().lock_degraded_opens == 0);
   }
 }
 

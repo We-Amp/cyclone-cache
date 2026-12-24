@@ -1762,6 +1762,10 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // s_shared_lock_errno_for_test (POSIX) and decrements it.
   static inline std::atomic<int> s_shared_lock_failures_for_test{0};
   static inline std::atomic<int> s_shared_lock_errno_for_test{0};
+  // The same for the init lock: each attempt that would take the byte-range
+  // lock fails with s_init_lock_errno_for_test instead (POSIX).
+  static inline std::atomic<int> s_init_lock_failures_for_test{0};
+  static inline std::atomic<int> s_init_lock_errno_for_test{0};
   // Opens that hold a descriptor and are about to take the init lock.
   static inline std::atomic<int> s_opens_at_init_lock_for_test{0};
   // Called once (and cleared) by the next open that has its descriptor and

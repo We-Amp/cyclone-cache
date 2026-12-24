@@ -796,9 +796,9 @@ std::expected<void, CacheError> Cache::start() {
     if (volume->lock_degraded_open()) {
       _impl->lock_degraded_opens.fetch_add(1, std::memory_order_relaxed);
       std::fprintf(stderr,
-                   "cyclone: opened volume %s without its lifetime lock: the "
-                   "lock call keeps failing; other processes cannot see that "
-                   "the file is in use\n",
+                   "cyclone: opened volume %s without a working lock on it: "
+                   "the lock call keeps failing; other processes may not see "
+                   "that the file is in use\n",
                    volume->config().path.c_str());
     }
   }

@@ -459,8 +459,9 @@ typedef struct {
    *     (cyclone_cache_set_reclaim_policy(), and
    *     cyclone_reclaim_cache_files() calls that name it first).
    *   lock_degraded_opens: volume opens that went ahead without the
-   *     cross-process lifetime lock because the lock call kept failing with
-   *     an error that does not prove the filesystem lacks locks.
+   *     cross-process lifetime lock (or with a fallback for the lock that
+   *     orders openers) because the lock call kept failing with an error
+   *     that does not prove the filesystem lacks locks.
    *     Expected 0. */
   uint64_t reclaimed_bytes;
   uint64_t lock_degraded_opens;

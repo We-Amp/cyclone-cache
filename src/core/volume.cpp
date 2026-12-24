@@ -413,7 +413,7 @@ constexpr std::array<std::byte, Volume::kTailFillPage> kZeroPage{};
 // to fight).
 
 // Outcome of an advisory-lock attempt.
-// Ambiguous: only from lock_lifetime_shared (POSIX), for an errno that
+// Ambiguous: POSIX only, never from the reset gate's probe, for an errno that
 // neither names a holder nor proves the filesystem has no locks (ENOLCK, ...).
 enum class LockResult : std::uint8_t {
   Acquired,
@@ -481,11 +481,11 @@ inline OVERLAPPED lock_overlapped(std::uint64_t byte) {
   return ov;
 }
 
-// Mirror of classify_lock_errno.  BROAD Unsupported: for the INIT lock and the
-// SHARED lifetime acquire, Unsupported is SAFE (init falls back / shared
-// degrades to ungated) and Conflict is the DANGEROUS one -- a spurious Conflict
-// at the shared acquire fails the open outright (see open_locked).  The
-// RESET-GATE probe must NOT use this; see win_error_is_persistent_unsupported.
+// BROAD Unsupported: for the INIT lock and the SHARED lifetime acquire,
+// Unsupported is SAFE (the open fails / shared degrades to ungated) and
+// Conflict is the DANGEROUS one -- a spurious Conflict at the shared acquire
+// fails the open outright (see open_locked).  The RESET-GATE probe must NOT use
+// this; see win_error_is_persistent_unsupported.
 LockResult classify_lock_win32(DWORD e) {
   if (e == ERROR_LOCK_VIOLATION || e == ERROR_SHARING_VIOLATION ||
       e == ERROR_IO_PENDING) {
@@ -516,19 +516,6 @@ static_assert(!win_error_is_persistent_unsupported(ERROR_LOCK_VIOLATION),
 #endif  // _WIN32
 
 #ifndef _WIN32
-// Classify an fcntl lock errno for the INIT-lock and shared-lifetime-acquire
-// paths.  EAGAIN/EACCES => a peer holds a conflicting lock.  Anything else =>
-// Unsupported.  Both callers treat Unsupported safely: the init lock falls back
-// to flock, and a failed shared acquire degrades to ungated -- NEITHER carries
-// a wipe risk.  The RESET-GATE probe deliberately does NOT use this classifier;
-// it must fail CLOSED on an ambiguous errno (see the probe below).
-LockResult classify_lock_errno(int e) {
-  if (e == EAGAIN || e == EACCES) {
-    return LockResult::Conflict;
-  }
-  return LockResult::Unsupported;
-}
-
 // Errnos that PROVE the filesystem/kernel has no OFD byte-range locking at all.
 // ONLY these may degrade the RESET GATE to ungated (and thus allow reset()):
 // if OFD locks cannot exist here, there is provably no peer to protect.
@@ -561,6 +548,19 @@ static_assert(
 static_assert(ofd_errno_is_persistent_unsupported(EINVAL),
               "EINVAL (OFD unsupported) must be allowed to degrade the gate");
 
+// Classify an fcntl lock errno for the init lock.  EAGAIN/EACCES => a peer
+// holds a conflicting lock.  Unsupported only with proof that there are no OFD
+// locks here, so that no peer can hold one either; anything else is Ambiguous.
+// The RESET-GATE probe does not use this: it has to fail CLOSED on an
+// ambiguous errno (see the probe below).
+LockResult classify_lock_errno(int e) {
+  if (e == EAGAIN || e == EACCES) {
+    return LockResult::Conflict;
+  }
+  return ofd_errno_is_persistent_unsupported(e) ? LockResult::Unsupported
+                                                : LockResult::Ambiguous;
+}
+
 // fcntl OFD lock on a single past-EOF byte.  cmd is F_OFD_SETLK (non-blocking)
 // or F_OFD_SETLKW (blocking); type is F_RDLCK / F_WRLCK / F_UNLCK.
 LockResult ofd_lock(int fd, int cmd, int type, std::uint64_t byte) {
@@ -570,6 +570,13 @@ LockResult ofd_lock(int fd, int cmd, int type, std::uint64_t byte) {
   fl.l_whence = SEEK_SET;
   fl.l_start = static_cast<off_t>(byte);
   fl.l_len = 1;
+#ifdef CYCLONE_TEST_SEAMS
+  if (byte == kInitLockByte && type == F_WRLCK &&
+      Volume::s_init_lock_failures_for_test.load() > 0) {
+    Volume::s_init_lock_failures_for_test.fetch_sub(1);
+    return classify_lock_errno(Volume::s_init_lock_errno_for_test.load());
+  }
+#endif
   int rc = 0;
   do {
     rc = fcntl(fd, cmd, &fl);
@@ -590,8 +597,10 @@ LockResult ofd_lock(int fd, int cmd, int type, std::uint64_t byte) {
 
 // One attempt at the EXCLUSIVE init lock, without waiting.  `kind`: how it was
 // taken, so that the matching release undoes the right lock family (None
-// unless Acquired).
-LockResult try_init_lock(int fd, InitLockKind& kind) {
+// unless Acquired).  `flock_on_ambiguous`: take the flock fallback also when
+// the byte-range lock fails with an error that proves nothing.
+LockResult try_init_lock(int fd, InitLockKind& kind,
+                         [[maybe_unused]] bool flock_on_ambiguous) {
   kind = InitLockKind::None;
 #ifdef _WIN32
   HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
@@ -607,16 +616,18 @@ LockResult try_init_lock(int fd, InitLockKind& kind) {
   return LockResult::Acquired;
 #else
   const LockResult r = ofd_lock(fd, F_OFD_SETLK, F_WRLCK, kInitLockByte);
-  if (r != LockResult::Unsupported) {
-    if (r == LockResult::Acquired) {
-      kind = InitLockKind::Ofd;
-    }
+  if (r == LockResult::Acquired) {
+    kind = InitLockKind::Ofd;
+  }
+  if (r == LockResult::Acquired || r == LockResult::Conflict ||
+      (r == LockResult::Ambiguous && !flock_on_ambiguous)) {
     return r;
   }
   // OFD locks unavailable on this fs: fall back to whole-file flock so
-  // the init-lock serialization still holds.  Safe because the lifetime gate
-  // also degrades to ungated here, so there is no fcntl lock for flock to
-  // fight.
+  // the init-lock serialization still holds: every opener here gets the same
+  // answer and takes the same lock.  After an ambiguous error that is not
+  // sure, so it is the last resort of an open that would otherwise never
+  // succeed.
   int rc = 0;
   do {
     rc = ::flock(fd, LOCK_EX | LOCK_NB);
@@ -631,19 +642,21 @@ LockResult try_init_lock(int fd, InitLockKind& kind) {
 
 // Acquires the init lock, waiting for another opener until `deadline` at the
 // latest.  Conflict: still held by then.  Unsupported: it cannot be taken at
-// all.  Polls, because a blocking lock call cannot be given a limit.  The pause
+// all.  Ambiguous (see try_init_lock): returned at once, the caller retries.
+// Polls, because a blocking lock call cannot be given a limit.  The pause
 // between two attempts grows, to half a millisecond at first, so that many
 // processes that start together get through quickly, and after a while to 5 ms,
 // so that a long wait costs nothing.
 LockResult acquire_init_lock(int fd, InitLockKind& kind,
-                             std::chrono::steady_clock::time_point deadline) {
+                             std::chrono::steady_clock::time_point deadline,
+                             bool flock_on_ambiguous) {
   constexpr std::chrono::microseconds kLongestPauseAtFirst{500};
   constexpr std::chrono::microseconds kLongestPause{5000};
   constexpr std::chrono::milliseconds kAtFirst{500};
   std::chrono::microseconds pause{50};
   const auto began = std::chrono::steady_clock::now();
   for (;;) {
-    const LockResult r = try_init_lock(fd, kind);
+    const LockResult r = try_init_lock(fd, kind, flock_on_ambiguous);
     const auto now = std::chrono::steady_clock::now();
     if (r != LockResult::Conflict || now >= deadline) {
       return r;
@@ -3037,7 +3050,8 @@ std::expected<void, CacheError> Volume::open() {
     wait.deadline = std::chrono::steady_clock::now() + wait.limit;
   }
   InitLockKind init_lock = InitLockKind::None;
-  const LockResult locked = acquire_init_lock(_fd, init_lock, wait.deadline);
+  const LockResult locked = acquire_init_lock(_fd, init_lock, wait.deadline,
+                                              _unlocked_open_on_ambiguous_lock);
   if (locked != LockResult::Acquired) {
     close();
     if (locked == LockResult::Conflict) {
@@ -3050,8 +3064,18 @@ std::expected<void, CacheError> Volume::open() {
                    static_cast<double>(wait.limit.count()) / 1000.0);
       return make_unexpected(CacheError::Timeout);
     }
+    if (locked == LockResult::Ambiguous) {
+      // As for the lifetime lock: Cache::start() retries, and on its last
+      // attempt accepts the other kind of lock, which it counts.
+      _last_open_retry = OpenRetry::kAmbiguousLock;
+    }
     return make_unexpected(CacheError::IoError);
   }
+#ifndef _WIN32
+  if (init_lock == InitLockKind::Flock && _unlocked_open_on_ambiguous_lock) {
+    _lock_degraded_open = true;
+  }
+#endif
 
   auto result = open_locked(created_new);
   release_init_lock(_fd, init_lock);
