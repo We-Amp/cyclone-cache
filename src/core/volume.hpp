@@ -322,6 +322,15 @@ using FileIdentity = std::pair<dev_t, ino_t>;
 using FileIdentity = std::pair<uint64_t, uint64_t>;
 #endif
 
+// A file that an open created, with its change time: an inode number can be
+// used again.
+struct CreatedFile {
+  FileIdentity identity;
+  int64_t changed_sec = 0;
+  int64_t changed_nsec = 0;
+  bool operator==(const CreatedFile &) const = default;
+};
+
 // Reclaim's owner rule (POSIX): the file belongs to one of `owners`, or to
 // root when this process is root and the file has a valid volume header.
 bool reclaim_owner_allows(const std::set<uint32_t> &owners, uint32_t file_uid,
@@ -2070,7 +2079,7 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // The file that this open sequence created and left empty, because it could
   // not get the init lock (an ambiguous error, POSIX).  Each open() takes it,
   // and keeps it for the next one only if it ends in the same way.
-  std::optional<FileIdentity> _created_empty;
+  std::optional<CreatedFile> _created_empty;
   // See set_open_wait().
   struct OpenWait {
     std::chrono::steady_clock::time_point deadline;
@@ -2878,7 +2887,7 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // Body of open() that runs under the exclusive cross-process init
   // lock; see volume.cpp.
   std::expected<void, CacheError> open_locked(
-      bool created_new, const std::optional<FileIdentity> &created_before);
+      bool created_new, const std::optional<CreatedFile> &created_before);
   // Clear all data and write a fresh header.  open_locked() only, before
   // any stripe or handle exists: it has none of close()'s teardown
   // handshake, so on an open volume it would rewrite what live handles use.

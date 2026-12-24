@@ -3068,6 +3068,20 @@ bool is_on_copy_on_write_fs([[maybe_unused]] int fd) {
 #endif
 }
 
+#ifndef _WIN32
+CreatedFile created_file(const struct stat& st) {
+#ifdef __APPLE__
+  const struct timespec& changed = st.st_ctimespec;
+#else
+  const struct timespec& changed = st.st_ctim;
+#endif
+  return {{st.st_dev, st.st_ino}, changed.tv_sec, changed.tv_nsec};
+}
+#else
+// Only an ambiguous lock error asks for it, and Windows has none.
+CreatedFile created_file(const CYCLONE_STAT_STRUCT& /*st*/) { return {}; }
+#endif
+
 }  // namespace
 
 std::expected<void, CacheError> Volume::open() {
@@ -3217,7 +3231,8 @@ std::expected<void, CacheError> Volume::open() {
 #ifndef _WIN32
     if (struct stat st{}; locked == LockResult::Ambiguous &&
                           ::fstat(_fd, &st) == 0 && st.st_size == 0) {
-      const FileIdentity file{st.st_dev, st.st_ino};
+      // After check_volume_file(), which can change the owner.
+      const CreatedFile file = created_file(st);
       if (created_new || created_before == file) {
         _created_empty = file;  // see open_locked
       }
@@ -3328,7 +3343,7 @@ std::expected<void, CacheError> Volume::check_attach(
 // (directory) initialization.  Error paths return without cleanup; open()
 // releases the lock and closes the volume on failure.
 std::expected<void, CacheError> Volume::open_locked(
-    bool created_new, const std::optional<FileIdentity>& created_before) {
+    bool created_new, const std::optional<CreatedFile>& created_before) {
   CYCLONE_STAT_STRUCT st;
   if (CYCLONE_FSTAT(_fd, &st) < 0) {
     return make_unexpected(CacheError::IoError);
@@ -3519,10 +3534,11 @@ std::expected<void, CacheError> Volume::open_locked(
     // Where every lock call fails with an unclear error, only the last attempt
     // goes on, and by then the file exists.  It still counts as new if an
     // earlier attempt of this same open sequence created it and it is still
-    // empty: it is this opener's own file, as with created_new above.  Every
+    // empty: it is this opener's own file, as with created_new above.  Its
+    // change time has to be the same too, not only its inode number.  Every
     // other file is refused here, an empty one included.
     if (ex == LockResult::Ambiguous && _lock_degraded_open && st.st_size == 0 &&
-        created_before && created_before == backing_identity()) {
+        created_before && *created_before == created_file(st)) {
       created_new = true;
       provenance = ResetProvenance::FreshInode;
     } else if (ex == LockResult::Unsupported) {
