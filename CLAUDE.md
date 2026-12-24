@@ -131,7 +131,7 @@ need `VCPKG_ROOT`; the `*-zig` presets disable tests/examples/benchmarks.
 ## Reproduce CI locally
 
 CI runs on GitHub-hosted runners only: a build-and-test matrix
-(`ubuntu-latest`, `windows-latest`, `macos-latest`) that configures with
+(`ubuntu-latest`, `ubuntu-24.04-arm`, `windows-latest`, `macos-latest`) that configures with
 `cmake -B build -DCMAKE_BUILD_TYPE=Release -DCYCLONE_USE_BUNDLED_SHA256=ON`,
 builds, and runs the tests with `ctest` (in parallel on Linux and Windows, one
 at a time on macOS), plus an OpenSSL-backend build, a public-hygiene check and

@@ -4,9 +4,10 @@
 name: CI
 
 # Minimal public CI: build + test on the three GitHub-hosted
-# platforms, plus the license-header gate and the public-tree hygiene gate
-# (tools/ci/check-public-hygiene.sh — keeps private-infrastructure and
-# private-process vocabulary out of the public tree). The sanitizer, TSan
+# platforms (Linux on x64 and arm64), plus the license-header gate and the
+# public-tree hygiene gate (tools/ci/check-public-hygiene.sh — keeps
+# private-infrastructure and private-process vocabulary out of the public
+# tree). The sanitizer, TSan
 # and fuzz lanes run nightly in nightly-sanitizers.yml; the remaining
 # exhaustive lanes (lint, CVE scanning, nightly stress) are deliberately not
 # part of this workflow.
@@ -41,7 +42,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       # Compiler cache: ccache on all three platforms, persisted with
