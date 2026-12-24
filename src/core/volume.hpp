@@ -680,8 +680,8 @@ struct Stripe {
   std::atomic<uint32_t> local_wrap_deferred_deadline_ms{0};
 
   // A full disk seen by this process's writers (Volume::wrap_on_full_disk):
-  // since when (steady-clock ns; 0 = not), and the pass, start and end of the
-  // last refused document.  Guarded by `mutex`.
+  // since when (steady-clock ns; 0 = not) and in which pass that began, and
+  // the start and end of the last refused document.  Guarded by `mutex`.
   uint64_t disk_full_since_ns = 0;
   uint64_t disk_full_pass = 0;
   uint64_t disk_full_offset = 0;

@@ -6259,11 +6259,11 @@ bool Volume::wrap_on_full_disk(Stripe* stripe, const WriteSlot& slot,
   if (_copy_on_write_fs) {
     return false;
   }
-  // How long the disk has been full here.  A cursor past the last refused
-  // write in the same pass means that some process stored a document in the
-  // meantime, however small: the disk had room, and this is a new shortage.
-  // In a later pass it says nothing below where that write would have ended,
-  // because the stripe has blocks there.
+  // How long the disk has been full here.  In the pass in which the shortage
+  // began, a cursor past the last refused write means that some process stored
+  // a document in the meantime, however small: the disk had room, and this is
+  // a new shortage.  In a later pass it says nothing below where that write
+  // would have ended, because the stripe has blocks there.
   const uint64_t now = steady_now_ns();
   const uint64_t pass = stripe->pass_of(stripe->exposure_gen());
   if (stripe->disk_full_since_ns == 0 ||
@@ -6271,8 +6271,8 @@ bool Volume::wrap_on_full_disk(Stripe* stripe, const WriteSlot& slot,
       (pass == stripe->disk_full_pass &&
        slot.write_offset > stripe->disk_full_offset)) {
     stripe->disk_full_since_ns = now;
+    stripe->disk_full_pass = pass;
   }
-  stripe->disk_full_pass = pass;
   stripe->disk_full_offset = slot.write_offset;
   stripe->disk_full_end = slot.new_write_pos;
   // Enough must lie behind the cursor to be worth going around in.  This is

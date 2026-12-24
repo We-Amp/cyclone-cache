@@ -259,6 +259,36 @@ TEST_CASE("A full disk is a new one after a smaller document fitted",
   CHECK(volume->stats().wrap_count == 1);
 }
 
+TEST_CASE("A stripe that reuses its blocks does not wait out a full disk again",
+          "[volume][disk_full][lease]") {
+  const Mode mode{GENERATE(false, true), GENERATE(false, true)};
+  CAPTURE(mode.multi_process, mode.retain);
+  TempCacheDir dir("diskfull_again");
+  LeaseTestClock clock;
+  auto volume = open_volume(dir.path(), mode);
+  const uint64_t full = data_start(*volume) + 6 * kMiB;
+  FakeDisk disk(full);
+  fill_disk(*volume, "first-");
+  clock.advance(kLater);
+  REQUIRE(put(*volume, "after") == CacheError::Success);
+  REQUIRE(volume->stats().wrap_count == 1);
+
+  // At the end of the next pass an open handle holds the wrap back.  A
+  // document that is small enough still finds a place there.
+  auto held = volume->read_sync(CacheKey("after"));
+  REQUIRE(held.has_value());
+  fill_disk(*volume, "second-");
+  REQUIRE(volume->stats().wrap_count == 1);
+  disk.set_limit(full + kSlotBytes / 2);
+  REQUIRE(put_alternate(*volume, "small", AlternateId::Original) ==
+          CacheError::Success);
+  held = make_unexpected(CacheError::Closed);  // closes the handle
+
+  // No time has passed, and none is needed: the disk is still full.
+  CHECK(put(*volume, "next") == CacheError::Success);
+  CHECK(volume->stats().wrap_count == 2);
+}
+
 TEST_CASE("A full copy-on-write filesystem costs no cached document",
           "[volume][disk_full]") {
   const Mode mode{GENERATE(false, true), GENERATE(false, true)};
@@ -398,11 +428,11 @@ TEST_CASE("Two processes that hit the full disk together share one ring",
   std::atomic<int> failed{0};
   std::atomic<int> wrong{0};
   const auto work = [&](Volume &volume, const std::string &who) {
+    const auto deadline = std::chrono::steady_clock::now() + seconds(30);
     for (int i = 0; i < kEach; ++i) {
       const std::string name = who + std::to_string(i);
       // The other thread's read handle can be open at the moment of a wrap,
       // which then rightly does not happen; it is closed at once.
-      const auto deadline = std::chrono::steady_clock::now() + seconds(30);
       CacheError result = put(volume, name);
       while (result != CacheError::Success &&
              std::chrono::steady_clock::now() < deadline) {
