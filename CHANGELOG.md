@@ -21,6 +21,24 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **A full disk stopped the cache from storing anything new until space was
+  freed.** After five seconds of refused writes, a stripe that already has
+  enough disk blocks now goes on inside them, and grows again once there is
+  room. Open read handles keep their bytes. This does not help on a
+  copy-on-write filesystem such as Btrfs or ZFS.
+- **With `sync_on_write`, a write whose flush failed was reported as
+  stored.** It now fails with `IoError`, and the key keeps its previous
+  content.
+- **A failed periodic directory sync went unnoticed.** It is now counted in
+  `CacheStats::directory_sync_failures` and reported on stderr.
+- **Intact entries at the very end of the cache file could not be read or
+  removed.**
+- **A passing lock error while a volume was opened could cost cached
+  entries.** The open is now retried.
+- **A damaged write position made every entry written after it unreadable**
+  until the stripe wrapped. Writers now correct it.
+- **An alternate write failed after a short or interrupted system call** that
+  a plain write already survived.
 - **`Cache::start()` ended with an exception when the process could not start
   another thread, and the cache could not be used or started again.** It now
   returns `InternalError`, stops what it had started, and can be called again.
