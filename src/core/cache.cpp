@@ -31,6 +31,7 @@
 #include "fork_gate.hpp"
 #include "hit_tracker.hpp"
 #include "steady_condition.hpp"
+#include "thread_start.hpp"
 #include "volume.hpp"
 
 // Thread cancellation on glibc is a forced unwind (abi::__forced_unwind),
@@ -90,7 +91,12 @@ class DirectorySyncer {
     }
     // Before the thread exists: its passes are fork-gated (see thread_func).
     install_fork_handlers();
-    _thread = std::thread(&DirectorySyncer::thread_func, this);
+    try {
+      _thread = start_library_thread([this] { thread_func(); });
+    } catch (...) {
+      _running.store(false);  // Not started: stop() has nothing to do
+      throw;
+    }
   }
 
   void stop() {
@@ -365,6 +371,77 @@ struct Cache::Impl {
   std::atomic<uint64_t> reclaimed_bytes{0};
   std::atomic<uint64_t> lock_degraded_opens{0};
 
+  // The parts of a teardown (see Cache::stop() for the protocol), shared by
+  // stop() and a start() that failed.
+  //
+  // Phase 1; the caller holds the gate exclusively and has set `stopping`.
+  // Returns the syncer, for finish_teardown() to join.
+  [[nodiscard]] std::unique_ptr<DirectorySyncer> begin_teardown() {
+    // Quiesce the optimization engine's intake UNDER the lock: request_stop()
+    // flips it off and stops its WorkQueue without joining, so once we release
+    // the lock no concurrent Cache operation can feed it (the workers are
+    // joined outside the lock, in phase 2).  Doing this under the lock is what
+    // keeps teardown safe against in-flight writers (a regression
+    // "Concurrent stop with in-flight writes"); the workers themselves must be
+    // joined outside the lock because they re-enter via read_sync()'s shared
+    // lock.
+    if (optimization_engine) {
+      optimization_engine->request_stop();
+    }
+
+    // Stop the hit tracker fully here: its flush thread never takes
+    // the cache gate, so joining it under the exclusive lock neither deadlocks
+    // nor races a concurrent operation (all of them are excluded by this
+    // lock).  Its final flush runs against still-open volumes.
+    if (hit_tracker) {
+      hit_tracker->stop();
+    }
+
+    // Detach the syncer; it is joined in phase 2, outside the lock (its sync
+    // pass takes the shared lock).  Volumes stay open until phase 3.
+    return std::move(directory_syncer);
+  }
+
+  // Phases 2 and 3; the caller does NOT hold the gate.
+  void finish_teardown(std::unique_ptr<DirectorySyncer> syncer) {
+    // Phase 2: join the threads whose bodies re-enter the Cache under the
+    // shared lock.  Safe to touch these pointers without the lock: `stopping`
+    // is set and start()/add_volume() are gated, so nothing mutates them.
+    if (optimization_engine) {
+      optimization_engine->join_threads();
+    }
+    if (syncer) {
+      syncer->stop();
+      syncer.reset();
+    }
+
+    // Phase 3: no background thread can reach the volumes anymore.
+    GateExclusive lock(gate);
+
+    // latch every outstanding anchor as torn BEFORE the stripes
+    // are freed by close() — handles from this generation gate their
+    // stripe-touching paths (release_borrow, the checked renews) on it, and
+    // the latch survives a later start() re-arming Volume::_teardown.
+    for (auto &anchor_set : read_anchors) {
+      for (auto &anchor : anchor_set) {
+        anchor->torn.store(true, std::memory_order_seq_cst);
+      }
+    }
+    for (auto &volume : volumes) {
+      volume->set_read_anchors(nullptr, 0);  // detach before close
+      volume->close();
+    }
+    // Drop the Cache's anchor refs; handles still open keep their own and
+    // continue to pin the closed Volume + its mapping until they close.
+    // (Kept installed on the fork-child stop() path, where no gate is
+    // held: reads are already denied by running=false there, and leaving
+    // the slots intact is safer for any straggler thread in the child.)
+    read_anchors.clear();
+
+    running = false;
+    stopping = false;
+  }
+
   // The open volumes as reclaim_directory() takes them; nullopt when the
   // file of one is not known or belongs to another process (attach_only), in
   // which case nothing may be removed.  The caller holds the gate.
@@ -563,7 +640,7 @@ std::expected<void, CacheError> Cache::add_volume(const std::string &path,
 std::expected<void, CacheError> Cache::add_volume(const VolumeConfig &config) {
   GateExclusive lock(_impl->gate);
 
-  if (_impl->running) {
+  if (_impl->running || _impl->stopping) {
     return make_unexpected(CacheError::Busy);
   }
 
@@ -737,12 +814,39 @@ std::expected<void, CacheError> Cache::start() {
     return make_unexpected(CacheError::Closed);
   }
 
-  GateExclusive lock(_impl->gate);
+  std::expected<void, CacheError> started;
+  std::unique_ptr<DirectorySyncer> syncer;
+  {
+    GateExclusive lock(_impl->gate);
 
-  if (_impl->running) {
-    return make_unexpected(CacheError::Busy);
+    if (_impl->running || _impl->stopping) {
+      return make_unexpected(CacheError::Busy);
+    }
+
+    try {
+      started = start_locked();
+#if CYCLONE_CACHE_FORCED_UNWIND
+    } catch (abi::__forced_unwind &) {
+      throw;  // Thread cancellation; must not be swallowed.
+#endif
+    } catch (...) {
+      // Out of threads or memory.
+      started = make_unexpected(CacheError::InternalError);
+    }
+    if (started) {
+      return started;
+    }
+
+    // Undo what did start, as stop() does.  `stopping` keeps every other
+    // start() and add_volume() out until that is done.
+    _impl->stopping = true;
+    syncer = _impl->begin_teardown();
   }
+  _impl->finish_teardown(std::move(syncer));
+  return started;
+}
 
+std::expected<void, CacheError> Cache::start_locked() {
   // Validate multi-process configuration
   const auto &mp_config = _impl->config.multi_process_config;
   if (mp_config.enabled) {
@@ -797,10 +901,7 @@ std::expected<void, CacheError> Cache::start() {
     volume->set_open_wait(open_deadline, open_wait);
     auto result = open_with_retries(*volume);
     if (!result) {
-      for (auto &v : _impl->volumes) {
-        v->close();
-      }
-      return result;
+      return result;  // start() closes the volumes
     }
     if (volume->lock_degraded_open()) {
       _impl->lock_degraded_opens.fetch_add(1, std::memory_order_relaxed);
@@ -978,8 +1079,8 @@ std::expected<void, CacheError> Cache::start() {
 
   // Start optimization engine
   if (_impl->optimization_engine) {
-    // The config was validated above, so this cannot fail; propagate anyway
-    // rather than leave the cache half-started if it ever does.
+    // The config was validated above, so only a thread that cannot be started
+    // fails here, with an exception.
     auto engine_started = _impl->optimization_engine->start();
     if (!engine_started) {
       return engine_started;
@@ -1085,68 +1186,9 @@ void Cache::stop() {
     _impl->stopping = true;  // Single-flight; `running` stays true so
                              // start()/add_volume() remain Busy-gated.
 
-    // Quiesce the optimization engine's intake UNDER the lock: request_stop()
-    // flips it off and stops its WorkQueue without joining, so once we release
-    // the lock no concurrent Cache operation can feed it (the workers are
-    // joined outside the lock, in phase 2).  Doing this under the lock is what
-    // keeps teardown safe against in-flight writers (a regression
-    // "Concurrent stop with in-flight writes"); the workers themselves must be
-    // joined outside the lock because they re-enter via read_sync()'s shared
-    // lock.
-    if (_impl->optimization_engine) {
-      _impl->optimization_engine->request_stop();
-    }
-
-    // Stop the hit tracker fully here: its flush thread never takes
-    // the cache gate, so joining it under the exclusive lock neither deadlocks
-    // nor races a concurrent operation (all of them are excluded by this
-    // lock).  Its final flush runs against still-open volumes.
-    if (_impl->hit_tracker) {
-      _impl->hit_tracker->stop();
-    }
-
-    // Detach the syncer; it is joined below, outside the lock (its sync pass
-    // takes the shared lock).  Volumes stay open until phase 3.
-    syncer = std::move(_impl->directory_syncer);
+    syncer = _impl->begin_teardown();
   }
-
-  // Phase 2 (cache gate not held): join the threads whose bodies re-enter the
-  // Cache under the shared lock.  Safe to touch these pointers without the
-  // lock: `stopping` is set and start()/add_volume() are gated, so nothing
-  // mutates them.
-  if (_impl->optimization_engine) {
-    _impl->optimization_engine->join_threads();
-  }
-  if (syncer) {
-    syncer->stop();
-    syncer.reset();
-  }
-
-  // Phase 3: no background thread can reach the volumes anymore.
-  GateExclusive lock(_impl->gate);
-
-  // latch every outstanding anchor as torn BEFORE the stripes
-  // are freed by close() — handles from this generation gate their
-  // stripe-touching paths (release_borrow, the checked renews) on it, and
-  // the latch survives a later start() re-arming Volume::_teardown.
-  for (auto &anchor_set : _impl->read_anchors) {
-    for (auto &anchor : anchor_set) {
-      anchor->torn.store(true, std::memory_order_seq_cst);
-    }
-  }
-  for (auto &volume : _impl->volumes) {
-    volume->set_read_anchors(nullptr, 0);  // detach before close
-    volume->close();
-  }
-  // Drop the Cache's anchor refs; handles still open keep their own and
-  // continue to pin the closed Volume + its mapping until they close.
-  // (Kept installed on the fork-child stop() path above, where no gate is
-  // held: reads are already denied by running=false there, and leaving
-  // the slots intact is safer for any straggler thread in the child.)
-  _impl->read_anchors.clear();
-
-  _impl->running = false;
-  _impl->stopping = false;
+  _impl->finish_teardown(std::move(syncer));
 }
 
 bool Cache::is_running() const { return _impl->running; }

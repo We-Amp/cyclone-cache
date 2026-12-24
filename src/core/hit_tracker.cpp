@@ -8,6 +8,7 @@
 #include <mutex>
 
 #include "fork_gate.hpp"
+#include "thread_start.hpp"
 
 #ifndef _WIN32
 #include <unistd.h>  // getpid(): see wake_flush_thread
@@ -35,7 +36,14 @@ void HitTracker::start(HitFlushCallback callback) {
     _thread_pid = static_cast<long>(::getpid());
 #endif
     _has_flush_thread.store(true, std::memory_order_release);
-    _flush_thread = std::thread(&HitTracker::flush_thread_func, this);
+    try {
+      _flush_thread = start_library_thread([this] { flush_thread_func(); });
+    } catch (...) {
+      // Not started: a later start() must be able to try again.
+      _has_flush_thread.store(false, std::memory_order_release);
+      _running.store(false);
+      throw;
+    }
   }
 }
 

@@ -385,6 +385,10 @@ class Cache {
   // start() opens the volumes and starts the background threads (hit-count
   // flush, periodic directory sync, the optimization engine when enabled);
   // stop() joins them and closes the volumes.  The destructor calls stop().
+  // When start() fails, whatever it had started is stopped again, and it can
+  // be called once more; InternalError is a thread that could not be started
+  // or memory that ran out.  The threads block the signals sent to the
+  // process (POSIX), so the application's handlers never run on them.
   //
   // FORK CONTRACT (POSIX; Windows has no fork).  A process may fork() while
   // a Cache is running, which is what a forking server does: the parent
@@ -574,6 +578,10 @@ class Cache {
 
   // add_volume() body without locking; callers hold _impl->mutex exclusively.
   std::expected<void, CacheError> add_volume_locked(const VolumeConfig &config);
+
+  // start() body; the caller holds the gate exclusively and undoes whatever
+  // was started when this fails or throws.
+  std::expected<void, CacheError> start_locked();
 
   struct Impl;
   std::unique_ptr<Impl> _impl;

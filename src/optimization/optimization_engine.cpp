@@ -8,6 +8,7 @@
 #include <optional>
 
 #include "../core/fork_gate.hpp"
+#include "../core/thread_start.hpp"
 #include "cyclone/cache.hpp"
 
 // Thread cancellation on glibc is a forced unwind (abi::__forced_unwind),
@@ -77,7 +78,7 @@ std::expected<void, CacheError> OptimizationEngine::start() {
   _thread_pool->start();
 
   // Start background monitoring thread
-  _monitoring_thread = std::thread([this] { monitoring_loop(); });
+  _monitoring_thread = start_library_thread([this] { monitoring_loop(); });
   return {};
 }
 
