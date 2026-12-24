@@ -186,8 +186,17 @@ seconds and the stripe already has a worthwhile span of blocks, the next refused
 write wraps the stripe early and caching goes on inside that span
 (`Volume::wrap_on_full_disk`). Such a wrap is optional: it waits for every
 protected borrow and never forces one. Once there is room, the stripe grows
-again. This does not help where rewriting a block needs a new one, as on a
-copy-on-write filesystem such as Btrfs or ZFS: keep free space there.
+again.
+
+This does not help where rewriting a block needs a new one. On Btrfs, ZFS and
+bcachefs the stripe therefore does not wrap early: writes fail until there is
+space, and the documents it has stay readable. Where Cyclone cannot tell, it
+does wrap early, once: that makes the stripe's previous documents unreachable
+(all of them in flush mode, those of the previous pass with wrap retention) and
+writes still fail until there is space. This can happen on overlayfs (as in
+containers) over such a filesystem, on a file that shares blocks with a
+snapshot, and on macOS and Windows volumes that work that way. Keep free space
+there.
 
 **One entry per key.** Under retention two passes resolve at once, so the
 directory must not hold a retained entry and a current entry for the same key.

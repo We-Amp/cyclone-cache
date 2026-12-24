@@ -24,8 +24,12 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - **A full disk stopped the cache from storing anything new until space was
   freed.** After five seconds of refused writes, a stripe that already has
   enough disk blocks now goes on inside them, and grows again once there is
-  room. Open read handles keep their bytes. This does not help on a
-  copy-on-write filesystem such as Btrfs or ZFS.
+  room. It waits for protected read handles, which keep their bytes. On Btrfs,
+  ZFS and bcachefs it does not do this, because rewriting a block needs free
+  space there too: writes fail until there is space, and cached entries stay.
+  Where that cannot be recognized (overlayfs over such a filesystem, a file that
+  shares blocks with a snapshot, some macOS and Windows volumes), a stripe can
+  lose its older entries once while writes still fail. Keep free space there.
 - **With `sync_on_write`, a write whose flush failed was reported as
   stored.** It now fails with `IoError`, and the key keeps its previous
   content. A filesystem that has no flush at all still stores writes.

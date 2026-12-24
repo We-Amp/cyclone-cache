@@ -2091,6 +2091,21 @@ bool reclaim_fs_name_is_local(const std::string& f_fstypename) {
          f_fstypename == "tmpfs";
 }
 
+bool fs_magic_is_copy_on_write(uint64_t f_type) {
+  switch (f_type) {
+    case 0x9123683E:  // Btrfs
+    case 0x2FC12FC1:  // ZFS
+    case 0xCA451A4E:  // bcachefs
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool fs_name_is_copy_on_write(const std::string& f_fstypename) {
+  return f_fstypename == "zfs";
+}
+
 bool reclaim_owner_allows(const std::set<uint32_t>& owners, uint32_t file_uid,
                           uint32_t effective_uid, bool valid_header) {
   if (owners.find(file_uid) != owners.end()) {
@@ -3003,6 +3018,34 @@ std::chrono::milliseconds Volume::automatic_open_wait(
   return std::min<std::chrono::milliseconds>(wait, kLongestAutomaticOpenWait);
 }
 
+namespace {
+
+// True when the filesystem of `fd` is known to be a copy-on-write one.
+bool is_on_copy_on_write_fs([[maybe_unused]] int fd) {
+#ifdef CYCLONE_TEST_SEAMS
+  if (const uint64_t magic = Volume::s_volume_fs_magic_for_test.load();
+      magic != 0) {
+    return fs_magic_is_copy_on_write(magic);
+  }
+#endif
+#ifdef _WIN32
+  return false;
+#else
+  struct statfs fs{};
+  if (::fstatfs(fd, &fs) != 0) {
+    return false;
+  }
+#if defined(__linux__)
+  // Through 32 bits, as in reclaim_directory_is_local.
+  return fs_magic_is_copy_on_write(static_cast<uint32_t>(fs.f_type));
+#else
+  return fs_name_is_copy_on_write(fs.f_fstypename);
+#endif
+#endif
+}
+
+}  // namespace
+
 std::expected<void, CacheError> Volume::open() {
   _last_open_retry = OpenRetry::kNone;
   if (_fd >= 0) {
@@ -3106,6 +3149,7 @@ std::expected<void, CacheError> Volume::open() {
 
   _reset_gate_degraded.store(false, std::memory_order_relaxed);
   _whole_file_map_failed.store(false, std::memory_order_relaxed);
+  _copy_on_write_fs = is_on_copy_on_write_fs(_fd);
 
   // the two-stage open above only picks the CREATOR of the file
   // -- it does not order a non-creator against the creator's initialization
@@ -6034,8 +6078,10 @@ std::expected<Volume::WriteSlot, CacheError> Volume::allocate_write_slot(
     if (!lease_gate(stripe, 0, stripe->chunks,
                     /*episode=*/wrap_from == nullptr)) {
       set_wrap_intent(stripe, false);
-      _wraps_deferred_by_lease.fetch_add(1, std::memory_order_relaxed);
-      _writes_dropped_by_lease.fetch_add(1, std::memory_order_relaxed);
+      if (wrap_from == nullptr) {  // else the full disk dropped the write
+        _wraps_deferred_by_lease.fetch_add(1, std::memory_order_relaxed);
+        _writes_dropped_by_lease.fetch_add(1, std::memory_order_relaxed);
+      }
       if (release_on_failure) {
         stripe->mmap_directory->release_write_lock(write_token);
       }
@@ -6208,20 +6254,33 @@ bool Volume::wrap_on_full_disk(Stripe* stripe, const WriteSlot& slot,
   if (!is_disk_full(fill_error) || !slot.deferred_publish) {
     return false;
   }
-  // How long the disk has been full here.  A write that starts where the last
-  // refused one would have ended means some process got past that point in
-  // the meantime: the disk had room, and this is a new shortage.
+  // There, the blocks behind the cursor cannot be written again either: a
+  // wrap would only cost the documents in them.
+  if (_copy_on_write_fs) {
+    return false;
+  }
+  // How long the disk has been full here.  A cursor past the last refused
+  // write in the same pass means that some process stored a document in the
+  // meantime, however small: the disk had room, and this is a new shortage.
+  // In a later pass it says nothing below where that write would have ended,
+  // because the stripe has blocks there.
   const uint64_t now = steady_now_ns();
+  const uint64_t pass = stripe->pass_of(stripe->exposure_gen());
   if (stripe->disk_full_since_ns == 0 ||
-      slot.write_offset >= stripe->disk_full_end) {
+      slot.write_offset >= stripe->disk_full_end ||
+      (pass == stripe->disk_full_pass &&
+       slot.write_offset > stripe->disk_full_offset)) {
     stripe->disk_full_since_ns = now;
   }
+  stripe->disk_full_pass = pass;
+  stripe->disk_full_offset = slot.write_offset;
   stripe->disk_full_end = slot.new_write_pos;
   // Enough must lie behind the cursor to be worth going around in.  This is
   // also the limit on how often it happens: the next early wrap comes only
   // after that much has been written again.  And where rewriting a block
-  // needs a new one (a copy-on-write filesystem), the first write after the
-  // wrap fails too and the stripe stays at its start, with no more wraps.
+  // needs a new one after all (a copy-on-write filesystem that open() could
+  // not recognize, a snapshot), the first write after the wrap fails too and
+  // the stripe stays at its start, with no more wraps.
   const uint64_t area = stripe->offset + stripe->size - stripe->data_offset;
   const uint64_t worthwhile =
       std::max<uint64_t>(stripe->retain ? 2 * stripe->chunk_size : area / 32,
@@ -7216,8 +7275,10 @@ std::optional<uint64_t> Volume::retention_prepare(
   if (need > frontier_abs(f)) {
     const uint64_t t = chunk_index_ceil(stripe, need);
     if (!advance_frontier(stripe, pass, f, t, /*episode=*/!early_wrap)) {
-      _advances_deferred_by_lease.fetch_add(1, std::memory_order_relaxed);
-      _writes_dropped_by_lease.fetch_add(1, std::memory_order_relaxed);
+      if (!early_wrap) {  // else the full disk dropped the write
+        _advances_deferred_by_lease.fetch_add(1, std::memory_order_relaxed);
+        _writes_dropped_by_lease.fetch_add(1, std::memory_order_relaxed);
+      }
       return std::nullopt;
     }
     f = t;

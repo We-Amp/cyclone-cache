@@ -306,6 +306,11 @@ std::optional<uint32_t> fingerprint_major(const std::string &stem);
 bool reclaim_fs_magic_is_local(uint64_t f_type);
 bool reclaim_fs_name_is_local(const std::string &f_fstypename);
 
+// The filesystems known to write changed file data to new blocks, so that
+// rewriting a part of a file needs free space.  Same two kinds of name.
+bool fs_magic_is_copy_on_write(uint64_t f_type);
+bool fs_name_is_copy_on_write(const std::string &f_fstypename);
+
 // How many files one reclaim pass over a directory checks at most.
 inline constexpr size_t kMaxReclaimCandidates = 1024;
 
@@ -675,9 +680,11 @@ struct Stripe {
   std::atomic<uint32_t> local_wrap_deferred_deadline_ms{0};
 
   // A full disk seen by this process's writers (Volume::wrap_on_full_disk):
-  // since when (steady-clock ns; 0 = not), and where the last refused
-  // document would have ended.  Guarded by `mutex`.
+  // since when (steady-clock ns; 0 = not), and the pass, start and end of the
+  // last refused document.  Guarded by `mutex`.
   uint64_t disk_full_since_ns = 0;
+  uint64_t disk_full_pass = 0;
+  uint64_t disk_full_offset = 0;
   uint64_t disk_full_end = 0;
 
   std::shared_mutex mutex;
@@ -1636,6 +1643,9 @@ class Volume : public std::enable_shared_from_this<Volume> {
   using FillWriteHook = std::function<int64_t(uint64_t offset, size_t length)>;
   static inline std::atomic<const FillWriteHook *> s_fill_write_hook_for_test{
       nullptr};
+  // Nonzero: open() takes this as the filesystem type of the volume file (a
+  // statfs f_type magic, on every platform) instead of asking the kernel.
+  static inline std::atomic<uint64_t> s_volume_fs_magic_for_test{0};
 #endif
 
   // Pause points of the handle-call / close() handshake (see HandleCall in
@@ -2063,6 +2073,9 @@ class Volume : public std::enable_shared_from_this<Volume> {
   bool _lock_degraded_open = false;
   // See VolumeStats::whole_file_map_failed.  A GAUGE: cleared on every open().
   std::atomic<bool> _whole_file_map_failed{false};
+  // The volume file is on a filesystem known to be copy-on-write.  Set by
+  // open() before any write.
+  bool _copy_on_write_fs = false;
   // Monotonic COUNTERS of resets that actually wiped data, split by the gate
   // state they ran under (see ResetProvenance in volume.cpp).  Unlike the gauge
   // above they are NEVER cleared on open() -- a reset that already happened

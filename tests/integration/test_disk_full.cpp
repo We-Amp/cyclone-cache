@@ -88,7 +88,12 @@ struct Mode {
   bool retain;
 };
 
-std::shared_ptr<Volume> open_volume(const std::string &path, Mode mode) {
+constexpr uint64_t kExt4 = 0xEF53;
+
+// The filesystem type is given, so that the cases do not depend on where the
+// temporary directory is.
+std::shared_ptr<Volume> open_volume(const std::string &path, Mode mode,
+                                    uint64_t fs_magic = kExt4) {
   VolumeConfig config;
   config.path = path;
   config.size = kVolumeBytes;
@@ -101,7 +106,10 @@ std::shared_ptr<Volume> open_volume(const std::string &path, Mode mode) {
       .set_process_index(0)
       .set_total_processes(1);
   auto volume = std::make_shared<Volume>(config, multi_process);
-  REQUIRE(volume->open().has_value());
+  Volume::s_volume_fs_magic_for_test.store(fs_magic);
+  const auto opened = volume->open();
+  Volume::s_volume_fs_magic_for_test.store(0);
+  REQUIRE(opened.has_value());
   REQUIRE(volume->stats().stripe_count == 1);
   return volume;
 }
@@ -225,6 +233,74 @@ TEST_CASE("A disk that is full for a moment costs no cached document",
   }
 }
 
+TEST_CASE("A full disk is a new one after a smaller document fitted",
+          "[volume][disk_full]") {
+  const Mode mode{GENERATE(false, true), GENERATE(false, true)};
+  CAPTURE(mode.multi_process, mode.retain);
+  TempCacheDir dir("diskfull_smaller");
+  LeaseTestClock clock;
+  auto volume = open_volume(dir.path(), mode);
+  const uint64_t full = data_start(*volume) + 6 * kMiB;
+  FakeDisk disk(full);
+  fill_disk(*volume, "first-");
+
+  // It ends before the refused document would have ended.
+  disk.set_limit(full + kSlotBytes / 2);
+  REQUIRE(put_alternate(*volume, "small", AlternateId::Original) ==
+          CacheError::Success);
+  clock.advance(kLater);
+  CHECK(put(*volume, "refused") == CacheError::IoError);
+  CHECK(volume->stats().wrap_count == 0);
+  CHECK(serves(*volume, "first-0"));
+
+  // This time nothing fits, so it is the same shortage.
+  clock.advance(kLater);
+  CHECK(put(*volume, "after") == CacheError::Success);
+  CHECK(volume->stats().wrap_count == 1);
+}
+
+TEST_CASE("A full copy-on-write filesystem costs no cached document",
+          "[volume][disk_full]") {
+  const Mode mode{GENERATE(false, true), GENERATE(false, true)};
+  // Btrfs, ZFS, bcachefs.
+  const uint64_t magic = GENERATE(0x9123683EULL, 0x2FC12FC1ULL, 0xCA451A4EULL);
+  CAPTURE(mode.multi_process, mode.retain, magic);
+  TempCacheDir dir("diskfull_cow");
+  LeaseTestClock clock;
+  auto volume = open_volume(dir.path(), mode, magic);
+  FakeDisk disk(data_start(*volume) + 6 * kMiB);
+  const int fitted = fill_disk(*volume, "first-");
+  disk.set_limit(0);  // no write finds a block, wherever it goes
+
+  for (int i = 0; i < 3; ++i) {
+    clock.advance(kLater);
+    REQUIRE(put(*volume, "refused") == CacheError::IoError);
+  }
+  CHECK(volume->stats().wrap_count == 0);
+  int served = 0;
+  for (int i = 0; i < fitted; ++i) {
+    served += serves(*volume, "first-" + std::to_string(i)) ? 1 : 0;
+  }
+  CHECK(served == fitted);
+
+  disk.set_limit(kVolumeBytes);
+  CHECK(put(*volume, "after") == CacheError::Success);
+}
+
+TEST_CASE("Which filesystems are copy-on-write", "[volume][disk_full][unit]") {
+  for (const uint64_t magic : {0x9123683EULL, 0x2FC12FC1ULL, 0xCA451A4EULL}) {
+    CHECK(fs_magic_is_copy_on_write(magic));
+  }
+  // ext4, XFS, tmpfs, overlayfs (its upper layer decides, and is not known).
+  for (const uint64_t magic :
+       {0xEF53ULL, 0x58465342ULL, 0x01021994ULL, 0x794C7630ULL, 0x0ULL}) {
+    CHECK_FALSE(fs_magic_is_copy_on_write(magic));
+  }
+  CHECK(fs_name_is_copy_on_write("zfs"));
+  CHECK_FALSE(fs_name_is_copy_on_write("apfs"));
+  CHECK_FALSE(fs_name_is_copy_on_write("hfs"));
+}
+
 TEST_CASE("A full disk does not make a stripe cycle through a few blocks",
           "[volume][disk_full]") {
   const Mode mode{GENERATE(false, true), GENERATE(false, true)};
@@ -265,6 +341,9 @@ TEST_CASE("A full disk never takes the bytes of an open read handle",
   }
   CHECK(volume->stats().wrap_count == 0);
   CHECK(volume->stats().wraps_forced_past_lease == 0);
+  // The disk refused those writes, not the handle.
+  CHECK(volume->stats().writes_dropped_by_lease == 0);
+  CHECK(volume->stats().wraps_deferred_by_lease == 0);
   CHECK(serves(*volume, "first-1"));
 
   held = make_unexpected(CacheError::Closed);  // closes the handle
@@ -323,11 +402,14 @@ TEST_CASE("Two processes that hit the full disk together share one ring",
       const std::string name = who + std::to_string(i);
       // The other thread's read handle can be open at the moment of a wrap,
       // which then rightly does not happen; it is closed at once.
-      int tries = 1000;
-      while (put(volume, name) != CacheError::Success && --tries > 0) {
-        std::this_thread::yield();
+      const auto deadline = std::chrono::steady_clock::now() + seconds(30);
+      CacheError result = put(volume, name);
+      while (result != CacheError::Success &&
+             std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        result = put(volume, name);
       }
-      if (tries == 0) {
+      if (result != CacheError::Success) {
         failed.fetch_add(1);
         continue;
       }
