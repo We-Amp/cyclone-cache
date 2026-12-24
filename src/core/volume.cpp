@@ -805,6 +805,38 @@ LockResult lock_lifetime_shared(int fd) {
 #endif
 }
 
+// Does another open volume hold the lifetime lock?  For the warning in
+// open_locked only.  Called under the init lock, before this volume takes its
+// own.
+bool lifetime_held_by_another(int fd) {
+#ifdef _WIN32
+  // Windows has no query.  The probe every multi-process opener makes at this
+  // point does: whoever could meet it waits for the init lock.
+  switch (try_lock_lifetime_exclusive(fd)) {
+    case LockResult::Acquired:
+      unlock_lifetime(fd);
+      return false;
+    case LockResult::Conflict:
+      return GetLastError() == ERROR_LOCK_VIOLATION;
+    default:
+      return false;
+  }
+#elif defined(F_OFD_GETLK)
+  // A query takes no lock, so it cannot make another process's open fail.  A
+  // conflicting exclusive lock is a cleanup looking at the file, not an open
+  // volume.
+  struct flock fl{};
+  fl.l_type = F_WRLCK;
+  fl.l_whence = SEEK_SET;
+  fl.l_start = static_cast<off_t>(kLifetimeLockByte);
+  fl.l_len = 1;
+  return ::fcntl(fd, F_OFD_GETLK, &fl) == 0 && fl.l_type == F_RDLCK;
+#else
+  (void)fd;
+  return false;
+#endif
+}
+
 // Drop a held EXCLUSIVE lifetime probe WITHOUT taking the shared lock (used on
 // error paths, and on Windows before taking the shared lock).
 void unlock_lifetime(int fd) {
@@ -3377,6 +3409,13 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
     }
   }
 
+  // Without multi-process mode every process keeps its own directory and
+  // write position, so two of them write over each other's documents.  Not
+  // refused: the old and the new process of a restart overlap like this.
+  const bool shared_unawares = !needs_reset && !created_new &&
+                               !_mp_config.enabled &&
+                               lifetime_held_by_another(_fd);
+
   // Extending and resetting a file start here and nowhere else, and only for
   // an opener that does not just attach, whatever the checks above concluded.
   if (attach &&
@@ -3566,7 +3605,17 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
   }
 #endif
 
-  return init_stripes(exclusive_open);
+  auto opened = init_stripes(exclusive_open);
+  if (opened && shared_unawares) {
+    std::fprintf(stderr,
+                 "cyclone: another process (or another cache in this one) "
+                 "already has volume %s open, and multi-process mode is off: "
+                 "they do not see each other's entries and overwrite them. "
+                 "Expected for a moment during a restart; otherwise enable "
+                 "multi-process mode or use a path per process\n",
+                 _config.path.c_str());
+  }
+  return opened;
 }
 
 void Volume::wait_for_handle_calls() noexcept {
