@@ -520,7 +520,7 @@ not something to suppress.
 cmake -B build-asan -DCMAKE_BUILD_TYPE=Debug \
   -DCMAKE_CXX_COMPILER=clang++-20 \
   -DCYCLONE_USE_BUNDLED_SHA256=ON \
-  -DCMAKE_CXX_FLAGS_DEBUG="-fsanitize=address,undefined -fno-sanitize=vptr -g" \
+  -DCMAKE_CXX_FLAGS_DEBUG="-fsanitize=address,undefined -fno-sanitize=vptr -fno-sanitize-recover=undefined -g" \
   -DCMAKE_EXE_LINKER_FLAGS_DEBUG="-fsanitize=address,undefined"
 cmake --build build-asan -j$(nproc)
 (cd build-asan && LSAN_OPTIONS="suppressions=$PWD/../tools/lsan_suppressions.txt" ./cyclone-tests)
@@ -535,7 +535,9 @@ cmake --build build-tsan -j$(nproc)
 (cd build-tsan && TSAN_OPTIONS="suppressions=$PWD/../tools/tsan_suppressions.txt" ./cyclone-tests)
 ```
 
-`-fno-sanitize=vptr` avoids spurious UBSan vptr reports. For a quick local
+`-fno-sanitize=vptr` avoids spurious UBSan vptr reports.
+`-fno-sanitize-recover=undefined` makes a UBSan report end the process; without
+it UBSan prints the report and the run still exits 0. For a quick local
 ASan build without reproducing the exact flags above, the one-flag
 `-DCYCLONE_ENABLE_ASAN=ON` (`CMakeLists.txt`) is simpler.
 
