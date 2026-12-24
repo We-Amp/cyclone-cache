@@ -3,6 +3,7 @@
 
 #include "mapped_file.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <climits>
@@ -687,9 +688,18 @@ class Win32MappedFile : public MappedFile {
   }
 
   std::error_code sync(std::span<std::byte> region, SyncMode mode) override {
-    // FlushViewOfFile initiates a write to the filesystem cache (async).
-    if (!FlushViewOfFile(region.data(), region.size())) {
-      return std::error_code(GetLastError(), std::system_category());
+    // FlushViewOfFile initiates a write to the filesystem cache (async).  It
+    // can fail with ERROR_LOCK_VIOLATION for a moment while others store into
+    // the view, so that error alone is tried again: 8 more times, after 127 ms
+    // of sleep in total (callers can hold a stripe's locks here).
+    constexpr int kFlushRetries = 8;
+    for (int retry = 0; !FlushViewOfFile(region.data(), region.size());
+         ++retry) {
+      const DWORD error = GetLastError();
+      if (error != ERROR_LOCK_VIOLATION || retry == kFlushRetries) {
+        return std::error_code(static_cast<int>(error), std::system_category());
+      }
+      Sleep(std::min<DWORD>(DWORD{1} << retry, 32));
     }
     // For synchronous mode, also call FlushFileBuffers to ensure data
     // reaches stable storage.  Skip for async to avoid blocking.
