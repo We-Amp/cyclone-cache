@@ -1608,8 +1608,16 @@ TEST_CASE("An unclear error on the init lock is not an open without it",
   }
   SECTION("a lasting one takes the other lock on the last attempt") {
     fail(GENERATE_COPY(ENOLCK, EPERM, ENOSYS), 1000);
+#ifdef __APPLE__
+    // Only the init lock fails here, and on macOS flock() excludes the lifetime
+    // lock, even on the same descriptor.  So the start fails while it lasts.
+    CHECK_FALSE(cache->start().has_value());
+    fail(0, 0);
+    CHECK(cache->start().has_value());
+#else
     REQUIRE(cache->start().has_value());
     CHECK(cache->stats().lock_degraded_opens == 1);
+#endif
   }
   SECTION("proof that there are no such locks opens at once, uncounted") {
     fail(ENOTSUP, 1);
