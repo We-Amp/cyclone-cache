@@ -158,6 +158,15 @@ static CycloneError cache_create_impl(const CycloneCacheConfig *config,
     return CYCLONE_INVALID_ARGUMENT;
   }
 
+#ifdef _WIN32
+  // Cache::add_volume refuses this with InvalidConfiguration; callers of this
+  // function have always got an internal error for it.
+  if (std::wstring wide; !utf8_path_to_wide(config->cache_path, wide)) {
+    fprintf(stderr, "cyclone: cache_path is not valid UTF-8\n");
+    return CYCLONE_INTERNAL_ERROR;
+  }
+#endif
+
   CacheConfig cc;
   cc.ram_cache_size = config->ram_cache_size_bytes;
   cc.enable_checksum = config->enable_checksum != 0;

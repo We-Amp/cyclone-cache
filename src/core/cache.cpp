@@ -638,6 +638,14 @@ std::expected<void, CacheError> Cache::add_volume(const std::string &path,
 }
 
 std::expected<void, CacheError> Cache::add_volume(const VolumeConfig &config) {
+#ifdef _WIN32
+  // Converting such a path throws, here or at the first use of the file.
+  if (std::wstring wide; !utf8_path_to_wide(config.path, wide)) {
+    std::fprintf(stderr, "cyclone: the volume path is not valid UTF-8\n");
+    return make_unexpected(CacheError::InvalidConfiguration);
+  }
+#endif
+
   GateExclusive lock(_impl->gate);
 
   if (_impl->running || _impl->stopping) {

@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "../io/mapped_file.hpp"
+#include "../io/mapped_fill.hpp"
 #include "../io/win_path.hpp"
 #include "../ram_cache/ram_cache.hpp"
 #include "cyclone/detail/expected_compat.hpp"
@@ -3615,6 +3616,16 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
                  "multi-process mode or use a path per process\n",
                  _config.path.c_str());
   }
+#ifdef _WIN32
+  if (opened && !attach) {
+    // Writes through a mapping leave the file's modification time alone, and
+    // an open without a size takes the newest file.  Best effort.
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    (void)SetFileTime(reinterpret_cast<HANDLE>(_get_osfhandle(_fd)), nullptr,
+                      nullptr, &now);
+  }
+#endif
   return opened;
 }
 
@@ -6471,13 +6482,11 @@ std::expected<void, CacheError> Volume::commit_write_impl(
                                              MappedFile::MapMode::ReadWrite);
   bool fill_ok = map_result.has_value();
   if (fill_ok) {
-    std::memcpy(map_result->data(), doc_head.data(), doc_head.size());
-    if (!tail.empty()) {
-      std::memcpy(map_result->data() + doc_head.size(), tail.data(),
-                  tail.size());
-    }
-    std::memset(map_result->data() + doc_size, 0, tail_fill);
-    if (_config.sync_on_write) {
+    fill_ok = fill_mapped({.to = map_result->data(),
+                           .head = doc_head,
+                           .tail = tail,
+                           .zeros = tail_fill});
+    if (fill_ok && _config.sync_on_write) {
       _mapped_file->sync(*map_result, MappedFile::SyncMode::Sync);
     }
     _mapped_file->unmap_region(*map_result);
@@ -8064,9 +8073,11 @@ std::expected<void, CacheError> Volume::commit_alternate_write_once(
       write_offset, fill.size() + tail_fill, MappedFile::MapMode::ReadWrite);
   bool fill_ok = map_result.has_value();
   if (fill_ok) {
-    std::memcpy(map_result->data(), fill.data(), fill.size());
-    std::memset(map_result->data() + fill.size(), 0, tail_fill);
-    if (_config.sync_on_write) {
+    fill_ok = fill_mapped({.to = map_result->data(),
+                           .head = fill,
+                           .tail = {},
+                           .zeros = tail_fill});
+    if (fill_ok && _config.sync_on_write) {
       _mapped_file->sync(*map_result, MappedFile::SyncMode::Sync);
     }
     _mapped_file->unmap_region(*map_result);
