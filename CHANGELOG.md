@@ -21,6 +21,60 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **A full disk stopped the cache from storing anything new until space was
+  freed.** On Linux and macOS, after five seconds of refused writes, a stripe
+  that already has enough disk blocks now goes on inside them, and grows again
+  once there is room. It waits for protected read handles, which keep their
+  bytes. On Btrfs, ZFS and bcachefs it does not do this, because rewriting a
+  block needs free space there too: writes fail until there is space, and
+  cached entries stay. Where that cannot be recognized (overlayfs over such a
+  filesystem, a file that shares blocks with a snapshot, some macOS volumes), a
+  stripe can lose its older entries once per shortage while writes still fail.
+  Keep free space there.
+- **With `sync_on_write`, a write whose flush failed was reported as
+  stored.** It now fails with `IoError`, and the key keeps its previous
+  content. A filesystem that has no flush at all still stores writes.
+- **A failed periodic directory sync went unnoticed.** It is now counted in
+  `CacheStats::directory_sync_failures` and reported on stderr.
+- **Intact entries at the very end of the cache file could not be read or
+  removed.**
+- **A passing lock error while a volume was opened could cost cached
+  entries.** The open is now retried.
+- **A damaged write position made every entry written after it unreadable**
+  until the stripe wrapped. Writers now correct it.
+- **A start could fail when another process kept removing the unused cache
+  file.** It now opens the file again at once, up to 100 times.
+- **An alternate write failed after a short or interrupted system call** that
+  a plain write already survived.
+- **`Cache::start()` ended with an exception when the process could not start
+  another thread, and the cache could not be used or started again.** It now
+  returns `InternalError`, stops what it had started, and can be called again.
+- **The library's threads could take signals meant for the application.** A
+  server that waits for `SIGTERM` or `SIGCHLD` could miss one. They now block
+  every signal sent to the process; faults of their own still reach a crash
+  handler. A helper process that an optimization plugin starts inherits that
+  mask and should reset it.
+- **A write lock left by a killed process is freed when the volume is opened
+  again**, instead of by the first write that runs into it.
+- **A process that found every lock slot taken, or had no file descriptor
+  left, never tried to get a slot again.** If such a process was killed during a
+  write, others waited up to 5 seconds. It now tries again every 30 seconds.
+- **A very long `hit_flush_interval` or `directory_sync_interval` made a
+  background thread run without pause.** Intervals are now limited to a year.
+- **On Linux systems with a glibc older than 2.30, setting the clock back
+  stalled the background flush and directory sync, and timed drains, for as
+  long as the step.**
+- **A failed allocation while an LRU RAM cache entry was replaced lost the
+  entry or the count of the memory in use.**
+- **Windows: a disk error during a write ended the process.** The write now
+  fails with `IoError`.
+- **Windows: a volume path that is not valid UTF-8 threw an exception from
+  `Cache::add_volume()`.** It now returns `InvalidConfiguration`.
+- **Windows: an open without a size could take an older cache file** after the
+  size was changed and changed back.
+- **Two processes using one path without multi-process mode overwrote each
+  other's entries without a word.** The second open now prints a warning, and
+  the fork documentation says when multi-process mode is needed.
 - **Stopping or destroying a cache could occasionally hang when the
   optimization engine is enabled.** `Cache::stop()` and the destructor waited
   forever for an optimization thread that missed the stop signal because it
@@ -505,9 +559,14 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `CacheConfig::hit_flush_interval` below 100 ms flushed late (a 50 ms
   interval flushed after at least 100 ms). It now sleeps
   `min(100 ms, remaining)`.
+- A damaged time value in a cache file is now limited to a valid range.
 
 ### Removed
 
+- **`cyclone::Cache` can no longer be moved. Code that used its move
+  constructor or move assignment no longer compiles.** Move the
+  `std::unique_ptr<Cache>` that `Cache::create()` returns instead. A moved-from
+  `Cache` crashed when it was destroyed. The C API is not affected.
 - The unused internal I/O executor (`src/io/executor.cpp`,
   `src/core/thread_util.hpp`); nothing public changes.
 

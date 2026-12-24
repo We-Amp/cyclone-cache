@@ -3,25 +3,30 @@
 
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <optional>
 #include <span>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include "core/document.hpp"
+#include "cyclone/alternate.hpp"
 #include "cyclone/cache.hpp"
 #include "cyclone/config.hpp"
 #include "cyclone/error.hpp"
 #include "cyclone/key.hpp"
 // fingerprint_cache_path -- declared unconditionally in volume.hpp, so this
 // include must be unconditional too (MSVC skips a _WIN32-guarded include and
-// then cannot resolve the helper the size-change / checksum tests call).
+// then cannot resolve the helper the size-change tests call).
 #include "core/volume.hpp"
 
 #ifndef _WIN32
@@ -570,101 +575,166 @@ TEST_CASE("InvalidConfiguration error message", "[multiprocess][error]") {
   REQUIRE(error_code.message() == "invalid configuration");
 }
 
-TEST_CASE("Checksum mismatch treated as cache miss",
+TEST_CASE("A document damaged on disk is not served after a reopen",
           "[multiprocess][checksum]") {
-  // This test verifies that when multi-process mode is enabled,
-  // a corrupted document (bad checksum) is treated as a cache miss,
-  // not an error.
+  // The directory is persistent in multi-process mode, so the entry itself
+  // survives the reopen (the intact second document proves that) and only the
+  // checksum can keep the damaged bytes from being served.
+  constexpr size_t kVolumeSize = static_cast<size_t>(10) * 1024 * 1024;
+  const std::string cache_path = get_temp_path("checksum_test");
+  const CacheKey damaged("checksum_test_key");
+  const CacheKey intact("checksum_test_intact");
+  const std::vector<std::byte> data(100, std::byte{0x42});
 
-  std::string cache_path = get_temp_path("checksum_test");
+  auto open_cache = [&] {
+    CacheConfig config;
+    config.set_multi_process(0, 1);
+    config.set_enable_checksum(true);
+    config.set_ram_cache_size(0);
+    auto cache = Cache::create(config);
+    REQUIRE(cache.has_value());
+    REQUIRE((*cache)->add_volume(cache_path, kVolumeSize).has_value());
+    REQUIRE((*cache)->start().has_value());
+    return std::move(*cache);
+  };
 
-  CacheConfig config;
-  config.set_multi_process(0,
-                           1);  // Single process but multi-process mode enabled
-  config.set_enable_checksum(true);
-
-  auto cache_result = Cache::create(config);
-  REQUIRE(cache_result.has_value());
-  auto &cache = *cache_result;
-
-  auto add_result =
-      cache->add_volume(cache_path, static_cast<size_t>(10 * 1024 * 1024));
-  REQUIRE(add_result.has_value());
-
-  auto start_result = cache->start();
-  REQUIRE(start_result.has_value());
-
-  // Write a valid document
-  CacheKey key("checksum_test_key");
+  uint64_t document = 0;
+  std::string volume_file;
   {
-    auto write_result = cache->write_sync(key, 100);
-    REQUIRE(write_result.has_value());
-    auto &handle = *write_result;
-    std::vector<std::byte> data(100, std::byte{0x42});
-    handle.write_sync(data);
-    handle.close_sync();
+    auto cache = open_cache();
+    for (const CacheKey &key : {damaged, intact}) {
+      auto handle = cache->write_sync(key, data.size());
+      REQUIRE(handle.has_value());
+      REQUIRE(handle->write_sync(data).has_value());
+      REQUIRE(handle->close_sync().has_value());
+      REQUIRE(cache->read_sync(key).has_value());
+    }
+    auto alternates = cache->list_alternates_sync(damaged);
+    REQUIRE(alternates.has_value());
+    REQUIRE(alternates->size() == 1);
+    document = (*alternates)[0].disk_offset;
+    volume_file = cache->volume_files().at(0).file_path;
+    cache->stop();
   }
 
-  // Verify we can read it
   {
-    auto read_result = cache->read_sync(key);
-    REQUIRE(read_result.has_value());
-  }
-
-  cache->stop();
-
-  // Now corrupt the file by flipping some bytes in the data area.  The cache
-  // opens a structural-fingerprint filename (see fingerprint_cache_path), so
-  // corrupt THAT file, not the pre-fingerprint path.
-  {
-    std::fstream file(fingerprint_cache_path(
-                          cache_path, static_cast<size_t>(10 * 1024 * 1024),
-                          /*stripe_size=*/0, /*mmap_directory=*/true),
+    std::fstream file(volume_file,
                       std::ios::in | std::ios::out | std::ios::binary);
     REQUIRE(file.is_open());
-
-    // Seek past the header (64 bytes) + directory area + document header
-    // and corrupt some content bytes
-    file.seekp(64 + 16384 * 10 + 200);  // Approximate location in data area
-    char garbage[] = {'\xFF', '\xFF', '\xFF', '\xFF'};
-    file.write(garbage, sizeof(garbage));
+    const uint64_t offset = document + Document::kHeaderSize + 40;
+    const auto payload = static_cast<std::streamoff>(offset);
+    // The bytes about to be damaged are the payload written above.
+    file.seekg(payload);
+    REQUIRE(file.get() == 0x42);
+    file.seekp(payload);
+    file.put('\x43');
     file.close();
+    REQUIRE_FALSE(file.fail());
   }
 
-  // Re-open the cache and try to read - should get NotFound (miss) not an error
   {
-    CacheConfig config2;
-    config2.set_multi_process(0, 1);
-    config2.set_enable_checksum(true);
-
-    auto cache2_result = Cache::create(config2);
-    REQUIRE(cache2_result.has_value());
-    auto &cache2 = *cache2_result;
-
-    auto add2_result =
-        cache2->add_volume(cache_path, static_cast<size_t>(10 * 1024 * 1024));
-    REQUIRE(add2_result.has_value());
-
-    auto start2_result = cache2->start();
-    REQUIRE(start2_result.has_value());
-
-    // Read should fail gracefully (NotFound, not Corrupted)
-    // Note: With in-memory directory, we won't find the entry anyway after
-    // restart This test verifies the checksum path doesn't crash or return
-    // unexpected errors
+    auto cache = open_cache();
     {
-      auto read_result = cache2->read_sync(key);
-      // Either NotFound (directory lost) or the read succeeds/fails gracefully
-      // The key point is no crash and no Corrupted error propagated
-      if (!read_result.has_value()) {
-        // NotFound is expected (in-memory directory lost on restart)
-        REQUIRE(read_result.error() == CacheError::NotFound);
-      }
-    }  // Handle must be destroyed before cache->stop()
-
-    cache2->stop();
+      auto read = cache->read_sync(damaged);
+      REQUIRE_FALSE(read.has_value());
+      REQUIRE(read.error() == CacheError::Corrupted);
+      REQUIRE(cache->read_sync(intact).has_value());
+    }  // Handles must be destroyed before cache->stop()
+    cache->stop();
   }
 
+  cleanup_temp_file(cache_path);
+}
+
+TEST_CASE("A damaged last-access time is limited to a valid range",
+          "[multiprocess][alternate]") {
+  using std::chrono::milliseconds;
+  using std::chrono::system_clock;
+  const int64_t latest =
+      std::chrono::duration_cast<milliseconds>(system_clock::duration::max())
+          .count();
+  struct Case {
+    int64_t stored;
+    int64_t reported;
+  };
+  const auto c = GENERATE_COPY(
+      Case{1700000000000, 1700000000000}, Case{latest, latest},
+      Case{latest + 1, latest},
+      Case{std::numeric_limits<int64_t>::max(), latest}, Case{0, 0},
+      Case{-1, 0}, Case{std::numeric_limits<int64_t>::min(), 0});
+  CAPTURE(c.stored);
+
+  constexpr size_t kVolumeSize = static_cast<size_t>(10) * 1024 * 1024;
+  const std::string cache_path = get_temp_path("last_access_test");
+  const CacheKey key("last_access_key");
+  const std::vector<std::byte> data(100, std::byte{0x42});
+
+  auto open_cache = [&] {
+    CacheConfig config;
+    config.enable_hit_tracking = false;  // it updates the field
+    config.set_multi_process(0, 1);
+    config.set_ram_cache_size(0);
+    auto cache = Cache::create(config);
+    REQUIRE(cache.has_value());
+    REQUIRE((*cache)->add_volume(cache_path, kVolumeSize).has_value());
+    REQUIRE((*cache)->start().has_value());
+    return std::move(*cache);
+  };
+
+  uint64_t document = 0;
+  std::string volume_file;
+  {
+    auto cache = open_cache();
+    auto handle = cache->write_sync(key, data.size());
+    REQUIRE(handle.has_value());
+    REQUIRE(handle->write_sync(data).has_value());
+    REQUIRE(handle->close_sync().has_value());
+    auto alternates = cache->list_alternates_sync(key);
+    REQUIRE(alternates.has_value());
+    REQUIRE(alternates->size() == 1);
+    document = (*alternates)[0].disk_offset;
+    volume_file = cache->volume_files().at(0).file_path;
+    cache->stop();
+  }
+  {
+    std::fstream file(volume_file,
+                      std::ios::in | std::ios::out | std::ios::binary);
+    REQUIRE(file.is_open());
+    const uint64_t offset = document + Document::kLastAccessOffset;
+    file.seekp(static_cast<std::streamoff>(offset));
+    file.write(reinterpret_cast<const char *>(&c.stored), sizeof(c.stored));
+    file.close();
+    REQUIRE_FALSE(file.fail());
+  }
+
+  // Records what the selector is given: the other path that reports the time.
+  struct RecordingSelector : StorageAlternateSelector {
+    [[nodiscard]] std::optional<size_t> select(
+        std::span<const AlternateInfo> alternates,
+        const AlternateSelectionContext & /*ctx*/) const override {
+      seen = alternates[0].last_access;
+      return 0;
+    }
+    mutable system_clock::time_point seen;
+  };
+
+  const system_clock::time_point expected{milliseconds(c.reported)};
+  {
+    auto cache = open_cache();
+    auto alternates = cache->list_alternates_sync(key);
+    REQUIRE(alternates.has_value());
+    REQUIRE(alternates->size() == 1);
+    CHECK((*alternates)[0].last_access == expected);
+    {
+      const RecordingSelector selector;
+      auto read = cache->read_alternate_sync(key, selector, {});
+      REQUIRE(read.has_value());
+      CHECK(selector.seen == expected);
+      REQUIRE(read->content().size() == data.size());
+      CHECK(read->content()[0] == data[0]);
+    }  // Handles must be destroyed before cache->stop()
+    cache->stop();
+  }
   cleanup_temp_file(cache_path);
 }
 

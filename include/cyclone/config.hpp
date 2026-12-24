@@ -877,6 +877,11 @@ struct CacheConfig {
 };
 
 struct VolumeConfig {
+  // UTF-8, on Windows too (add_volume() refuses anything else there).
+  // Processes that have one path open at the same time need multi-process
+  // mode (CacheConfig::set_multi_process).  Without it they overwrite each
+  // other's entries; such an open is not refused, so that a restart can
+  // overlap, but it prints a warning.
   std::string path;
   // 0 = attach to an existing volume and take the size from it.  Such an open
   // never creates a volume and never resets one, at any start(): it fails with

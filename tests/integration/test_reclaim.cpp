@@ -10,6 +10,7 @@
 // SKIP otherwise; the rule they exercise also has a table test that does not.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -21,6 +22,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <new>
@@ -37,7 +39,17 @@
 #include "io/win_path.hpp"
 #include "support/temp_cache.hpp"
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+// After windows.h.
+#include <aclapi.h>
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -94,6 +106,28 @@ void write_text_file(const std::string& path, const std::string& text) {
   out << text;
   out.close();
   REQUIRE(out.good());
+}
+
+// Makes this process's user the owner.  A file that an elevated process
+// creates can belong to Administrators instead, and reclaim keeps such a file
+// when it has no valid header.
+void own_by_current_user([[maybe_unused]] const std::string& path) {
+#ifdef _WIN32
+  HANDLE token = nullptr;
+  REQUIRE(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) != 0);
+  alignas(TOKEN_USER) std::array<std::byte, 256> user{};
+  DWORD len = 0;
+  const BOOL known = GetTokenInformation(token, TokenUser, user.data(),
+                                         static_cast<DWORD>(user.size()), &len);
+  CloseHandle(token);
+  REQUIRE(known != 0);
+  std::wstring name = utf8_to_path(path).wstring();
+  const DWORD error = SetNamedSecurityInfoW(
+      name.data(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+      reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid, nullptr, nullptr,
+      nullptr);
+  REQUIRE(error == ERROR_SUCCESS);
+#endif
 }
 
 void backdate(const std::string& path, std::chrono::seconds age) {
@@ -171,6 +205,7 @@ TEST_CASE("start() with kSuperseded removes other formats and legacy files",
   write_volume_file(newer);
   write_volume_file(base);
   write_text_file(base + ".small", "");  // an empty legacy file counts
+  own_by_current_user(base + ".small");
   write_volume_file(orphan);
   backdate(orphan, 48h);
 
@@ -639,6 +674,8 @@ struct SeamReset {
     Volume::s_reclaim_hook_for_test.store(nullptr);
     Volume::s_reclaim_fs_magic_for_test.store(0);
     Volume::s_shared_lock_failures_for_test.store(0);
+    Volume::s_init_lock_failures_for_test.store(0);
+    Volume::s_all_locks_errno_for_test.store(0);
     Volume::s_reclaim_dir_hook_for_test.store(nullptr);
   }
 };
@@ -1191,6 +1228,124 @@ TEST_CASE("start() retries when the file is removed during its open",
   }
 }
 
+namespace {
+
+// Calls `step` with 0, 1, 2, ... in every open, when it has the file open and
+// does not hold the init lock yet: the place where a remover gets in.
+class DuringEachOpen {
+ public:
+  explicit DuringEachOpen(std::function<void(int)> step) {
+    s_step = std::move(step);
+    s_count = 0;
+    Volume::s_before_init_lock_hook_for_test.store(&call);
+  }
+  ~DuringEachOpen() { Volume::s_before_init_lock_hook_for_test.store(nullptr); }
+  DuringEachOpen(const DuringEachOpen&) = delete;
+  DuringEachOpen& operator=(const DuringEachOpen&) = delete;
+
+ private:
+  static void call() {
+    Volume::s_before_init_lock_hook_for_test.store(&call);  // it runs once
+    s_step(s_count++);
+  }
+  static inline std::function<void(int)> s_step;
+  static inline int s_count = 0;
+};
+
+// The lowest free descriptor: higher afterwards when one was left open.
+int next_descriptor() {
+  const int fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+  ::close(fd);
+  return fd;
+}
+
+}  // namespace
+
+TEST_CASE("start() outlasts a file that is removed again and again",
+          "[reclaim][retry]") {
+  TempCacheDir dir;
+  const std::string base = dir.path();
+  const std::string file = live_name(base);
+  started_cache(base)->stop();
+  auto cache = make_cache(base);
+  int not_removed = 0;
+  const auto remove = [&](const std::string& path) {
+    not_removed += ::unlink(path.c_str()) == 0 ? 0 : 1;
+  };
+  const int before = opens_so_far();
+  const int descriptor = next_descriptor();
+
+  SECTION("more often than there are retries") {
+    const DuringEachOpen hook([&](int i) {
+      if (i < 20) {
+        remove(file);
+      }
+    });
+    CHECK(cache->start().has_value());
+    CHECK(opens_so_far() - before == 21);
+    CHECK(exists(file));
+  }
+  SECTION("but not without end") {
+    const DuringEachOpen hook([&](int) { remove(file); });
+    const auto began = std::chrono::steady_clock::now();
+    const auto started = cache->start();
+    CHECK(std::chrono::steady_clock::now() - began < 25s);
+    REQUIRE_FALSE(started.has_value());
+    CHECK(started.error() == CacheError::IoError);
+    CHECK(opens_so_far() - before == 1 + 100 + 5);
+    CHECK(next_descriptor() == descriptor);
+    CHECK_FALSE(exists(file));
+  }
+  SECTION("nor past the time limit of the start") {
+    cache = make_cache(base, ReclaimPolicy::kOff, kLiveSize, 1ms);
+    const DuringEachOpen hook([&](int i) {
+      if (i == 0) {
+        std::this_thread::sleep_for(5ms);
+      }
+      remove(file);
+    });
+    const auto started = cache->start();
+    REQUIRE_FALSE(started.has_value());
+    CHECK(started.error() == CacheError::IoError);
+    CHECK(opens_so_far() - before == 6);
+  }
+  SECTION("with one maximum for all volumes of a start") {
+    const std::string second = dir.path("second.dat");
+    REQUIRE(cache->add_volume(second, kLiveSize).has_value());
+    const DuringEachOpen hook([&](int i) {
+      if (i != 60) {  // the open of the first volume that succeeds
+        remove(i < 60 ? file : live_name(second));
+      }
+    });
+    REQUIRE_FALSE(cache->start().has_value());
+    CHECK(opens_so_far() - before == 61 + 1 + 40 + 5);
+    CHECK(next_descriptor() == descriptor);
+  }
+  CHECK(not_removed == 0);
+}
+
+TEST_CASE("start() pauses and counts when the file still has a name",
+          "[reclaim][retry]") {
+  TempCacheDir dir;
+  const std::string base = dir.path();
+  const std::string file = live_name(base);
+  started_cache(base)->stop();
+  auto cache = make_cache(base);
+  const std::string moved = dir.path("moved");
+  int not_moved = 0;
+  const int before = opens_so_far();
+  const DuringEachOpen hook([&](int) {
+    not_moved += ::rename(file.c_str(), moved.c_str()) == 0 ? 0 : 1;
+  });
+  const auto began = std::chrono::steady_clock::now();
+  const auto started = cache->start();
+  CHECK(std::chrono::steady_clock::now() - began >= 100ms);
+  REQUIRE_FALSE(started.has_value());
+  CHECK(started.error() == CacheError::IoError);
+  CHECK(opens_so_far() - before == 6);
+  CHECK(not_moved == 0);
+}
+
 TEST_CASE("start() never retries a reset refused for a live peer",
           "[reclaim][retry]") {
   TempCacheDir dir;
@@ -1414,6 +1569,222 @@ TEST_CASE("start() on a lifetime lock call that fails", "[reclaim][retry]") {
     CHECK(cache->stats().lock_degraded_opens == 0);
     CHECK(cache->stats().volumes_with_degraded_reset_gate == 1);
   }
+}
+
+TEST_CASE("An unclear error on the init lock is not an open without it",
+          "[reclaim][lock]") {
+  const SeamReset reset;
+  TempCacheDir dir("initlock");
+  auto cache = make_cache(dir.path());
+  const auto fail = [](int error, int times) {
+    Volume::s_init_lock_errno_for_test.store(error);
+    Volume::s_init_lock_failures_for_test.store(times);
+  };
+
+  SECTION("a passing ENOLCK does not get past the opener that holds it") {
+    // The opener has to wait for the holder, not to take another kind of lock.
+    {
+      std::ofstream(utf8_to_path(live_name(dir.path()))) << "";
+    }
+    HeldLock opener(live_name(dir.path()), kInitByte, F_WRLCK);
+    REQUIRE(opener.held());
+    VolumeConfig config;
+    config.path = live_name(dir.path());
+    config.size = kLiveSize;
+    Volume volume(config);
+    volume.set_open_wait(std::chrono::steady_clock::now(),
+                         std::chrono::milliseconds(0));
+    fail(ENOLCK, 1);
+    CHECK_FALSE(volume.open().has_value());
+    CHECK(volume.last_open_retry() == Volume::OpenRetry::kAmbiguousLock);
+    CHECK(fs::file_size(utf8_to_path(live_name(dir.path()))) == 0);
+    opener.release();
+    CHECK(volume.open().has_value());
+  }
+  SECTION("a passing ENOLCK is retried") {
+    fail(ENOLCK, 5);
+    REQUIRE(cache->start().has_value());
+    CHECK(cache->stats().lock_degraded_opens == 0);
+  }
+  SECTION("a lasting one takes the other lock on the last attempt") {
+    fail(GENERATE_COPY(ENOLCK, EPERM, ENOSYS), 1000);
+#ifdef __APPLE__
+    // Only the init lock fails here, and on macOS flock() excludes the lifetime
+    // lock, even on the same descriptor.  So the start fails while it lasts.
+    CHECK_FALSE(cache->start().has_value());
+    fail(0, 0);
+    CHECK(cache->start().has_value());
+#else
+    REQUIRE(cache->start().has_value());
+    CHECK(cache->stats().lock_degraded_opens == 1);
+#endif
+  }
+  SECTION("proof that there are no such locks opens at once, uncounted") {
+    fail(ENOTSUP, 1);
+    REQUIRE(cache->start().has_value());
+    CHECK(cache->stats().lock_degraded_opens == 0);
+  }
+}
+
+TEST_CASE("A volume can be created where every lock call fails unclearly",
+          "[reclaim][lock]") {
+  const SeamReset reset;
+  TempCacheDir dir("nolocks");
+  const std::string file = live_name(dir.path());
+  const auto size = [&] { return fs::file_size(utf8_to_path(file)); };
+  const auto leave = [&](const std::string& content) {
+    std::ofstream(utf8_to_path(file), std::ios::binary) << content;
+  };
+  const int error = GENERATE(ENOLCK, EPERM, ENOSYS);
+  CAPTURE(error);
+
+  SECTION("a new one, and again on the next start") {
+    Volume::s_all_locks_errno_for_test.store(error);
+    {
+      auto cache = make_cache(dir.path());
+      REQUIRE(cache->start().has_value());
+      CHECK(cache->stats().lock_degraded_opens == 1);
+      CHECK(cache->write_sync(CacheKey("k"), 1).has_value());
+    }
+    auto again = make_cache(dir.path());
+    REQUIRE(again->start().has_value());
+    CHECK(again->stats().lock_degraded_opens == 1);
+    CHECK(again->stats().resets_under_degraded_gate == 0);
+  }
+  SECTION("not over an empty file that somebody else left behind") {
+    leave("");
+    const FileIdentity identity = identity_of(file);
+    const auto modified = fs::last_write_time(utf8_to_path(file));
+    Volume::s_all_locks_errno_for_test.store(error);
+    auto cache = make_cache(dir.path());
+    const auto started = cache->start();
+    REQUIRE_FALSE(started.has_value());
+    CHECK(started.error() == CacheError::ResetRefusedLivePeer);
+    CHECK(size() == 0);
+    CHECK(identity_of(file) == identity);
+    const bool untouched = fs::last_write_time(utf8_to_path(file)) == modified;
+    CHECK(untouched);
+  }
+  SECTION("not over a process that holds the file") {
+    leave("");
+    const HeldLock peer(file, kLifetimeByte, F_RDLCK);
+    REQUIRE(peer.held());
+    Volume::s_init_lock_errno_for_test.store(error);
+    Volume::s_init_lock_failures_for_test.store(1000);
+    auto cache = make_cache(dir.path());
+    const auto started = cache->start();
+    REQUIRE_FALSE(started.has_value());
+    CHECK(started.error() == CacheError::ResetRefusedLivePeer);
+    CHECK(size() == 0);
+  }
+  SECTION("not over a file with content") {
+    leave("x");
+    Volume::s_all_locks_errno_for_test.store(error);
+    auto cache = make_cache(dir.path());
+    const auto started = cache->start();
+    REQUIRE_FALSE(started.has_value());
+    CHECK(started.error() == CacheError::ResetRefusedLivePeer);
+    CHECK(size() == 1);
+  }
+  SECTION("not over another empty file than the one it created") {
+    Volume::s_all_locks_errno_for_test.store(error);
+    VolumeConfig config;
+    config.path = file;
+    config.size = kLiveSize;
+    Volume volume(config);
+    REQUIRE_FALSE(volume.open().has_value());
+    REQUIRE(volume.last_open_retry() == Volume::OpenRetry::kAmbiguousLock);
+    // Renamed, not removed: its inode number stays taken.
+    fs::rename(utf8_to_path(file), utf8_to_path(file + ".old"));
+    leave("");
+    volume.set_unlocked_open_on_ambiguous_lock(true);
+    const auto opened = volume.open();
+    REQUIRE_FALSE(opened.has_value());
+    CHECK(opened.error() == CacheError::ResetRefusedLivePeer);
+    CHECK(size() == 0);
+  }
+  SECTION("not because of a file created before a successful open") {
+    VolumeConfig config;
+    config.path = file;
+    config.size = kLiveSize;
+    Volume volume(config);
+    Volume::s_all_locks_errno_for_test.store(error);
+    REQUIRE_FALSE(volume.open().has_value());
+    REQUIRE(volume.last_open_retry() == Volume::OpenRetry::kAmbiguousLock);
+    Volume::s_all_locks_errno_for_test.store(0);
+    REQUIRE(volume.open().has_value());
+    volume.close();
+    // The same inode, empty again: what a reused inode number looks like.
+    fs::resize_file(utf8_to_path(file), 0);
+    Volume::s_all_locks_errno_for_test.store(error);
+    volume.set_unlocked_open_on_ambiguous_lock(true);
+    const auto opened = volume.open();
+    REQUIRE_FALSE(opened.has_value());
+    CHECK(opened.error() == CacheError::ResetRefusedLivePeer);
+    CHECK(size() == 0);
+  }
+}
+
+TEST_CASE("Another empty file with the same inode number is refused",
+          "[reclaim][lock]") {
+  const SeamReset reset;
+  TempCacheDir dir("reusedinode");
+  const std::string file = live_name(dir.path());
+  const auto changed = [&] {
+    struct stat st{};
+    REQUIRE(::stat(file.c_str(), &st) == 0);
+#ifdef __APPLE__
+    const struct timespec& time = st.st_ctimespec;
+#else
+    const struct timespec& time = st.st_ctim;
+#endif
+    return std::pair<int64_t, int64_t>(time.tv_sec, time.tv_nsec);
+  };
+  // Attempts between the new file and the last one.
+  const int attempts = GENERATE(0, 1);
+  CAPTURE(attempts);
+
+  Volume::s_all_locks_errno_for_test.store(ENOLCK);
+  VolumeConfig config;
+  config.path = file;
+  config.size = kLiveSize;
+  Volume volume(config);
+  REQUIRE_FALSE(volume.open().has_value());
+  REQUIRE(volume.last_open_retry() == Volume::OpenRetry::kAmbiguousLock);
+  const FileIdentity identity = identity_of(file);
+  const auto created = changed();
+
+  bool reused = false;
+  for (int i = 0; i < 50 && !reused; ++i) {
+    // At once, before another process can get the number.
+    fs::remove(utf8_to_path(file));
+    {
+      std::ofstream(utf8_to_path(file)) << "";
+    }
+    if (identity_of(file) == identity) {
+      // Longer than a tick of the clock that file times come from.
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      REQUIRE(::chmod(file.c_str(), 0600) == 0);
+      reused = changed() != created;
+    }
+  }
+  if (!reused) {
+    SKIP("no new file got the same inode number and another change time");
+  }
+  const auto recreated = changed();
+
+  for (int i = 0; i < attempts; ++i) {
+    REQUIRE_FALSE(volume.open().has_value());
+    REQUIRE(volume.last_open_retry() == Volume::OpenRetry::kAmbiguousLock);
+  }
+  volume.set_unlocked_open_on_ambiguous_lock(true);
+  const auto opened = volume.open();
+  REQUIRE_FALSE(opened.has_value());
+  CHECK(opened.error() == CacheError::ResetRefusedLivePeer);
+  CHECK(fs::file_size(utf8_to_path(file)) == 0);
+  CHECK(identity_of(file) == identity);
+  const bool untouched = changed() == recreated;
+  CHECK(untouched);
 }
 
 // --- Several processes -----------------------------------------------------

@@ -30,15 +30,19 @@ extern "C" {
  */
 typedef uint8_t CycloneError;
 enum {
-  CYCLONE_OK = 0,    /* Success */
-  CYCLONE_NOT_FOUND, /* Entry not found (also used by exists() for "does not
-                        exist") */
-  CYCLONE_EXISTS,    /* Entry already exists */
-  CYCLONE_NO_SPACE, /* No space available (disk full or in-flight limit reached)
-                     */
-  CYCLONE_IO_ERROR, /* I/O operation failed */
-  CYCLONE_CORRUPTED,        /* Data corruption detected */
-  CYCLONE_INVALID_KEY,      /* Invalid cache key */
+  CYCLONE_OK = 0,      /* Success */
+  CYCLONE_NOT_FOUND,   /* Entry not found (also used by exists() for "does not
+                          exist") */
+  CYCLONE_EXISTS,      /* Entry already exists */
+  CYCLONE_NO_SPACE,    /* No room for the write.  Either for the moment: open
+                          read handles protect the bytes it would replace (try
+                          again later), or the limit on fetches in flight is
+                          reached.  Or for good: the object does not fit in one
+                          stripe of the cache, or is over 4 GiB.  A full disk is
+                          CYCLONE_IO_ERROR. */
+  CYCLONE_IO_ERROR,    /* I/O operation failed; also a full disk or quota */
+  CYCLONE_CORRUPTED,   /* Data corruption detected */
+  CYCLONE_INVALID_KEY, /* Invalid cache key */
   CYCLONE_INVALID_ARGUMENT, /* Invalid function argument (NULL pointer,
                                zero-length key, etc.) */
   CYCLONE_NOT_INITIALIZED,  /* Cache not started or shutting down */
@@ -106,7 +110,8 @@ typedef struct CycloneReadHandle CycloneReadHandle;
  * -------------------------------------------------------------------------- */
 
 typedef struct {
-  const char *cache_path;
+  const char *cache_path; /* UTF-8, on Windows too.  Two processes that have
+                             the same path open need enable_mmap_directory */
   uint64_t cache_size_bytes;
   uint64_t ram_cache_size_bytes; /* In-memory (RAM) tier size in bytes, copied
                                     verbatim to CacheConfig::ram_cache_size.
@@ -459,8 +464,9 @@ typedef struct {
    *     (cyclone_cache_set_reclaim_policy(), and
    *     cyclone_reclaim_cache_files() calls that name it first).
    *   lock_degraded_opens: volume opens that went ahead without the
-   *     cross-process lifetime lock because the lock call kept failing with
-   *     an error that does not prove the filesystem lacks locks.
+   *     cross-process lifetime lock (or with a fallback for the lock that
+   *     orders openers) because the lock call kept failing with an error
+   *     that does not prove the filesystem lacks locks.
    *     Expected 0. */
   uint64_t reclaimed_bytes;
   uint64_t lock_degraded_opens;
@@ -516,6 +522,12 @@ typedef struct {
  *   ends the child's use of the handle only: the parent's cache keeps
  *   running.  A child that wants background threads of its own creates a
  *   cache of its own with cyclone_cache_create().
+ * - Parent and child may both go on using the cache only when it was created
+ *   with enable_mmap_directory.  Without it each has its own copy of the
+ *   directory and of the write position from the fork on: they do not see
+ *   each other's entries and write over each other's documents.  Opening,
+ *   forking and leaving the cache to one of them (a parent that exits) is
+ *   fine either way.
  * - Not covered: other threads of the application that are inside a cache
  *   call at the instant of the fork, and children made with vfork() or a
  *   direct clone().  Read and write handles open at the fork stay the

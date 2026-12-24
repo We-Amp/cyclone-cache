@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "../io/mapped_file.hpp"
+#include "../io/mapped_fill.hpp"
 #include "../io/win_path.hpp"
 #include "../ram_cache/ram_cache.hpp"
 #include "cyclone/detail/expected_compat.hpp"
@@ -243,28 +244,78 @@ void copy_document_bytes(std::span<const std::byte> src,
 
 namespace {
 
+// How much of a fill write to do: `length`, unless a test asked for a failure
+// (a negative errno) or a short write.
+int64_t fill_write_length([[maybe_unused]] uint64_t offset, size_t length) {
+#ifdef CYCLONE_TEST_SEAMS
+  if (const auto* hook =
+          Volume::s_fill_write_hook_for_test.load(std::memory_order_acquire)) {
+    return (*hook)(offset, length);
+  }
+#endif
+  return static_cast<int64_t>(length);
+}
+
+// The disk, or the user's quota on it, has no block left for the write.
+bool is_disk_full(int error) {
+#ifdef EDQUOT
+  if (error == EDQUOT) {
+    return true;
+  }
+#endif
+  return error == ENOSPC;
+}
+
+// An error of the data flush that leaves the bytes in doubt.  Some filesystems
+// have no flush at all and say so; there a flush can promise nothing, and
+// failing on it would only make the volume unusable.  Windows has no such
+// answer (_commit reports most failures as EBADF), so every error counts.
+constexpr bool is_flush_failure([[maybe_unused]] int error) {
+#ifdef _WIN32
+  return true;
+#else
+  return error != EINVAL && error != ENOSYS && error != ENOTSUP &&
+         error != EOPNOTSUPP;
+#endif
+}
+
 #ifndef _WIN32
+// The most one write call is given: Linux stops just below 2 GiB, and macOS
+// refuses a larger request instead of shortening it.
+constexpr size_t kMaxWriteBytes = size_t{1} << 30;
+
+// One pwrite of a fill.
+ssize_t fill_pwrite(int fd, std::span<const std::byte> bytes, uint64_t offset) {
+  bytes = bytes.first(std::min(bytes.size(), kMaxWriteBytes));
+  const int64_t length = fill_write_length(offset, bytes.size());
+  if (length < 0) {
+    errno = static_cast<int>(-length);
+    return -1;
+  }
+  return pwrite(fd, bytes.data(), static_cast<size_t>(length),
+                static_cast<off_t>(offset));
+}
+
 // Write `parts` back to back at `offset`: the fill of one document written as
 // its head and its content from the caller's buffer, never joined into one
-// contiguous copy first.  Retries short writes and EINTR; false on any other
-// error.
-bool pwrite_parts(int fd, std::span<const std::span<const std::byte>> parts,
-                  uint64_t offset) {
+// contiguous copy first.  Retries short writes and EINTR; returns 0, or the
+// errno of any other error.
+int pwrite_parts(int fd, std::span<const std::span<const std::byte>> parts,
+                 uint64_t offset) {
   for (auto part : parts) {
     while (!part.empty()) {
-      const ssize_t n =
-          pwrite(fd, part.data(), part.size(), static_cast<off_t>(offset));
+      const ssize_t n = fill_pwrite(fd, part, offset);
       if (n < 0 && errno == EINTR) {
         continue;
       }
       if (n <= 0) {
-        return false;
+        return n < 0 ? errno : EIO;
       }
       part = part.subspan(static_cast<size_t>(n));
       offset += static_cast<uint64_t>(n);
     }
   }
-  return true;
+  return 0;
 }
 
 // The same, as ONE pwritev: the write of a document with a tail fill (see
@@ -275,23 +326,31 @@ bool pwrite_parts(int fd, std::span<const std::span<const std::byte>> parts,
 // cover only the start of its first page, and a filesystem that must read a
 // partially written, uncached block first (ext4, XFS) would read it
 // synchronously inside the write -- the read the fill exists to avoid.
-bool pwritev_parts(int fd, std::span<const std::span<const std::byte>> parts,
-                   uint64_t offset) {
+int pwritev_parts(int fd, std::span<const std::span<const std::byte>> parts,
+                  uint64_t offset) {
   constexpr size_t kMaxParts = 4;
   std::array<iovec, kMaxParts> iov{};
   size_t count = 0;
+  size_t total = 0;
   for (auto part : parts) {
     if (part.empty()) {
       continue;
     }
     if (count == kMaxParts) {
-      return false;  // a caller bug: every fill has at most three parts
+      return EINVAL;  // a caller bug: every fill has at most three parts
     }
+    total += part.size();
     // iovec takes a non-const pointer; pwritev only reads through it.
     iov[count].iov_base =
         const_cast<void*>(static_cast<const void*>(part.data()));
     iov[count].iov_len = part.size();
     ++count;
+  }
+  if (total > kMaxWriteBytes) {
+    return pwrite_parts(fd, parts, offset);  // cannot be one call anyway
+  }
+  if (const int64_t length = fill_write_length(offset, total); length < 0) {
+    return static_cast<int>(-length);
   }
   size_t first = 0;
   while (first < count) {
@@ -301,7 +360,7 @@ bool pwritev_parts(int fd, std::span<const std::span<const std::byte>> parts,
       continue;
     }
     if (n <= 0) {
-      return false;
+      return n < 0 ? errno : EIO;
     }
     // Short write: skip the iovecs it completed and trim the one it ended in.
     auto done = static_cast<size_t>(n);
@@ -315,7 +374,7 @@ bool pwritev_parts(int fd, std::span<const std::span<const std::byte>> parts,
       iov[first].iov_len -= done;
     }
   }
-  return true;
+  return 0;
 }
 
 // Zeros for the tail fill (Volume::kTailFillPage): it runs from a document's
@@ -413,8 +472,8 @@ constexpr std::array<std::byte, Volume::kTailFillPage> kZeroPage{};
 // to fight).
 
 // Outcome of an advisory-lock attempt.
-// Ambiguous: only from lock_lifetime_shared (POSIX), for an errno that
-// neither names a holder nor proves the filesystem has no locks (ENOLCK, ...).
+// Ambiguous: POSIX only, for an errno that neither names a holder nor proves
+// the filesystem has no locks (ENOLCK, ...).
 enum class LockResult : std::uint8_t {
   Acquired,
   Conflict,
@@ -481,11 +540,11 @@ inline OVERLAPPED lock_overlapped(std::uint64_t byte) {
   return ov;
 }
 
-// Mirror of classify_lock_errno.  BROAD Unsupported: for the INIT lock and the
-// SHARED lifetime acquire, Unsupported is SAFE (init falls back / shared
-// degrades to ungated) and Conflict is the DANGEROUS one -- a spurious Conflict
-// at the shared acquire fails the open outright (see open_locked).  The
-// RESET-GATE probe must NOT use this; see win_error_is_persistent_unsupported.
+// BROAD Unsupported: for the INIT lock and the SHARED lifetime acquire,
+// Unsupported is SAFE (the open fails / shared degrades to ungated) and
+// Conflict is the DANGEROUS one -- a spurious Conflict at the shared acquire
+// fails the open outright (see open_locked).  The RESET-GATE probe must NOT use
+// this; see win_error_is_persistent_unsupported.
 LockResult classify_lock_win32(DWORD e) {
   if (e == ERROR_LOCK_VIOLATION || e == ERROR_SHARING_VIOLATION ||
       e == ERROR_IO_PENDING) {
@@ -516,19 +575,6 @@ static_assert(!win_error_is_persistent_unsupported(ERROR_LOCK_VIOLATION),
 #endif  // _WIN32
 
 #ifndef _WIN32
-// Classify an fcntl lock errno for the INIT-lock and shared-lifetime-acquire
-// paths.  EAGAIN/EACCES => a peer holds a conflicting lock.  Anything else =>
-// Unsupported.  Both callers treat Unsupported safely: the init lock falls back
-// to flock, and a failed shared acquire degrades to ungated -- NEITHER carries
-// a wipe risk.  The RESET-GATE probe deliberately does NOT use this classifier;
-// it must fail CLOSED on an ambiguous errno (see the probe below).
-LockResult classify_lock_errno(int e) {
-  if (e == EAGAIN || e == EACCES) {
-    return LockResult::Conflict;
-  }
-  return LockResult::Unsupported;
-}
-
 // Errnos that PROVE the filesystem/kernel has no OFD byte-range locking at all.
 // ONLY these may degrade the RESET GATE to ungated (and thus allow reset()):
 // if OFD locks cannot exist here, there is provably no peer to protect.
@@ -561,6 +607,19 @@ static_assert(
 static_assert(ofd_errno_is_persistent_unsupported(EINVAL),
               "EINVAL (OFD unsupported) must be allowed to degrade the gate");
 
+// Classify an fcntl lock errno for the init lock.  EAGAIN/EACCES => a peer
+// holds a conflicting lock.  Unsupported only with proof that there are no OFD
+// locks here, so that no peer can hold one either; anything else is Ambiguous.
+// The RESET-GATE probe does not use this: it has to fail CLOSED on an
+// ambiguous errno (see the probe below).
+LockResult classify_lock_errno(int e) {
+  if (e == EAGAIN || e == EACCES) {
+    return LockResult::Conflict;
+  }
+  return ofd_errno_is_persistent_unsupported(e) ? LockResult::Unsupported
+                                                : LockResult::Ambiguous;
+}
+
 // fcntl OFD lock on a single past-EOF byte.  cmd is F_OFD_SETLK (non-blocking)
 // or F_OFD_SETLKW (blocking); type is F_RDLCK / F_WRLCK / F_UNLCK.
 LockResult ofd_lock(int fd, int cmd, int type, std::uint64_t byte) {
@@ -570,6 +629,16 @@ LockResult ofd_lock(int fd, int cmd, int type, std::uint64_t byte) {
   fl.l_whence = SEEK_SET;
   fl.l_start = static_cast<off_t>(byte);
   fl.l_len = 1;
+#ifdef CYCLONE_TEST_SEAMS
+  if (type != F_UNLCK && Volume::s_all_locks_errno_for_test.load() != 0) {
+    return classify_lock_errno(Volume::s_all_locks_errno_for_test.load());
+  }
+  if (byte == kInitLockByte && type == F_WRLCK &&
+      Volume::s_init_lock_failures_for_test.load() > 0) {
+    Volume::s_init_lock_failures_for_test.fetch_sub(1);
+    return classify_lock_errno(Volume::s_init_lock_errno_for_test.load());
+  }
+#endif
   int rc = 0;
   do {
     rc = fcntl(fd, cmd, &fl);
@@ -590,8 +659,10 @@ LockResult ofd_lock(int fd, int cmd, int type, std::uint64_t byte) {
 
 // One attempt at the EXCLUSIVE init lock, without waiting.  `kind`: how it was
 // taken, so that the matching release undoes the right lock family (None
-// unless Acquired).
-LockResult try_init_lock(int fd, InitLockKind& kind) {
+// unless Acquired).  `flock_on_ambiguous`: take the flock fallback also when
+// the byte-range lock fails with an error that proves nothing.
+LockResult try_init_lock(int fd, InitLockKind& kind,
+                         [[maybe_unused]] bool flock_on_ambiguous) {
   kind = InitLockKind::None;
 #ifdef _WIN32
   HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
@@ -607,16 +678,18 @@ LockResult try_init_lock(int fd, InitLockKind& kind) {
   return LockResult::Acquired;
 #else
   const LockResult r = ofd_lock(fd, F_OFD_SETLK, F_WRLCK, kInitLockByte);
-  if (r != LockResult::Unsupported) {
-    if (r == LockResult::Acquired) {
-      kind = InitLockKind::Ofd;
-    }
+  if (r == LockResult::Acquired) {
+    kind = InitLockKind::Ofd;
+  }
+  if (r == LockResult::Acquired || r == LockResult::Conflict ||
+      (r == LockResult::Ambiguous && !flock_on_ambiguous)) {
     return r;
   }
   // OFD locks unavailable on this fs: fall back to whole-file flock so
-  // the init-lock serialization still holds.  Safe because the lifetime gate
-  // also degrades to ungated here, so there is no fcntl lock for flock to
-  // fight.
+  // the init-lock serialization still holds: every opener here gets the same
+  // answer and takes the same lock.  After an ambiguous error that is not
+  // sure, so it is the last resort of an open that would otherwise never
+  // succeed.
   int rc = 0;
   do {
     rc = ::flock(fd, LOCK_EX | LOCK_NB);
@@ -631,19 +704,21 @@ LockResult try_init_lock(int fd, InitLockKind& kind) {
 
 // Acquires the init lock, waiting for another opener until `deadline` at the
 // latest.  Conflict: still held by then.  Unsupported: it cannot be taken at
-// all.  Polls, because a blocking lock call cannot be given a limit.  The pause
+// all.  Ambiguous (see try_init_lock): returned at once, the caller retries.
+// Polls, because a blocking lock call cannot be given a limit.  The pause
 // between two attempts grows, to half a millisecond at first, so that many
 // processes that start together get through quickly, and after a while to 5 ms,
 // so that a long wait costs nothing.
 LockResult acquire_init_lock(int fd, InitLockKind& kind,
-                             std::chrono::steady_clock::time_point deadline) {
+                             std::chrono::steady_clock::time_point deadline,
+                             bool flock_on_ambiguous) {
   constexpr std::chrono::microseconds kLongestPauseAtFirst{500};
   constexpr std::chrono::microseconds kLongestPause{5000};
   constexpr std::chrono::milliseconds kAtFirst{500};
   std::chrono::microseconds pause{50};
   const auto began = std::chrono::steady_clock::now();
   for (;;) {
-    const LockResult r = try_init_lock(fd, kind);
+    const LockResult r = try_init_lock(fd, kind, flock_on_ambiguous);
     const auto now = std::chrono::steady_clock::now();
     if (r != LockResult::Conflict || now >= deadline) {
       return r;
@@ -682,8 +757,9 @@ void release_init_lock(int fd, InitLockKind kind) {
 //
 // FAILS CLOSED on an ambiguous errno.  The caller resets ONLY on Acquired and
 // degrades-then-resets ONLY on Unsupported, so this returns Unsupported for a
-// PROVEN no-OFD-support errno and Conflict (= "assume a peer, do not reset")
-// for anything ambiguous -- see ofd_errno_is_persistent_unsupported.
+// PROVEN no-OFD-support errno only -- see ofd_errno_is_persistent_unsupported.
+// Anything ambiguous means "assume a peer, do not reset": Ambiguous on POSIX,
+// Conflict on Windows.  open_locked() has one exception, for its own new file.
 LockResult try_lock_lifetime_exclusive(int fd) {
 #ifdef _WIN32
   HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
@@ -707,6 +783,11 @@ LockResult try_lock_lifetime_exclusive(int fd) {
   fl.l_start = static_cast<off_t>(kLifetimeLockByte);
   fl.l_len = 1;
   int rc = 0;
+#ifdef CYCLONE_TEST_SEAMS
+  if (Volume::s_all_locks_errno_for_test.load() != 0) {
+    return classify_lock_errno(Volume::s_all_locks_errno_for_test.load());
+  }
+#endif
   do {
     rc = fcntl(fd, F_OFD_SETLK, &fl);
   } while (rc != 0 && errno == EINTR);
@@ -724,7 +805,7 @@ LockResult try_lock_lifetime_exclusive(int fd) {
   if (ofd_errno_is_persistent_unsupported(e)) {
     return LockResult::Unsupported;
   }
-  return LockResult::Conflict;
+  return LockResult::Ambiguous;
 #endif
 }
 
@@ -732,6 +813,9 @@ LockResult try_lock_lifetime_exclusive(int fd) {
 // The fcntl of lock_lifetime_shared: 0, or the errno it failed with.
 int shared_lifetime_errno(int fd) {
 #ifdef CYCLONE_TEST_SEAMS
+  if (Volume::s_all_locks_errno_for_test.load() != 0) {
+    return Volume::s_all_locks_errno_for_test.load();
+  }
   if (Volume::s_shared_lock_failures_for_test.load() > 0) {
     Volume::s_shared_lock_failures_for_test.fetch_sub(1);
     return Volume::s_shared_lock_errno_for_test.load();
@@ -817,6 +901,38 @@ void unlock_lifetime(int fd) {
   UnlockFileEx(handle, 0, 1, 0, &ov);
 #else
   (void)ofd_lock(fd, F_OFD_SETLK, F_UNLCK, kLifetimeLockByte);
+#endif
+}
+
+// Does another open volume hold the lifetime lock?  For the warning in
+// open_locked only.  Called under the init lock, before this volume takes its
+// own.
+bool lifetime_held_by_another(int fd) {
+#ifdef _WIN32
+  // Windows has no query.  The probe every multi-process opener makes at this
+  // point does: whoever could meet it waits for the init lock.
+  switch (try_lock_lifetime_exclusive(fd)) {
+    case LockResult::Acquired:
+      unlock_lifetime(fd);
+      return false;
+    case LockResult::Conflict:
+      return GetLastError() == ERROR_LOCK_VIOLATION;
+    default:
+      return false;
+  }
+#elif defined(F_OFD_GETLK)
+  // A query takes no lock, so it cannot make another process's open fail.  A
+  // conflicting exclusive lock is a cleanup looking at the file, not an open
+  // volume.
+  struct flock fl{};
+  fl.l_type = F_WRLCK;
+  fl.l_whence = SEEK_SET;
+  fl.l_start = static_cast<off_t>(kLifetimeLockByte);
+  fl.l_len = 1;
+  return ::fcntl(fd, F_OFD_GETLK, &fl) == 0 && fl.l_type == F_RDLCK;
+#else
+  (void)fd;
+  return false;
 #endif
 }
 
@@ -916,6 +1032,21 @@ bool stripe_geometry_fits(size_t volume_size, size_t explicit_stripe_size,
              Document::kHeaderSize;
 }
 
+// The stored time (milliseconds since the epoch) as a time_point.  The value
+// comes from the cache file and may be damaged: one that is not positive reads
+// as the epoch, and one past what system_clock can hold as the last
+// millisecond it can.  The clock's resolution differs per standard library, so
+// the limit does too.
+std::chrono::system_clock::time_point time_from_stored_ms(int64_t ms) {
+  using std::chrono::milliseconds;
+  using std::chrono::system_clock;
+  constexpr int64_t kLatestMs =
+      std::chrono::duration_cast<milliseconds>(system_clock::duration::max())
+          .count();
+  return system_clock::time_point(
+      milliseconds(std::clamp<int64_t>(ms, 0, kLatestMs)));
+}
+
 // Helper function to build AlternateInfo from a document
 // Extracts common code from chain traversal lambdas
 AlternateInfo build_alternate_info(const DocumentReader& reader,
@@ -927,10 +1058,7 @@ AlternateInfo build_alternate_info(const DocumentReader& reader,
   info.disk_offset = disk_offset;
   info.content_length = doc.total_len;
   info.hit_count = doc.hit_count;
-  if (doc.last_access > 0) {
-    info.last_access = std::chrono::system_clock::time_point(
-        std::chrono::milliseconds(doc.last_access));
-  }
+  info.last_access = time_from_stored_ms(doc.last_access);
   auto header_span = reader.header();
   info.header.assign(header_span.begin(), header_span.end());
 
@@ -944,6 +1072,20 @@ struct MappedDocument {
   std::span<std::byte> region;
   DocumentReader reader;
 };
+
+// Every document starts on an 8-byte boundary, so every write cursor is one.
+constexpr bool is_aligned_cursor(uint64_t position) {
+  return position % 8 == 0;
+}
+
+// How much to map of a document whose length is not known yet: `length`, but
+// not past the end of its stripe, which can be the end of the file.  No
+// document reaches further.
+uint64_t map_length_within(const Stripe& stripe, uint64_t abs_offset,
+                           uint64_t length) {
+  const uint64_t end = stripe.offset + stripe.size;
+  return abs_offset < end ? std::min(length, end - abs_offset) : length;
+}
 
 static std::optional<MappedDocument> map_document(MappedFile& mf,
                                                   uint64_t abs_offset,
@@ -1894,7 +2036,7 @@ void gc_superseded_volumes(const std::vector<Volume*>& live_volumes,
       // live peer holds the shared lock (skip); the persistent-unsupported
       // errno classification (ofd_errno_is_persistent_unsupported) is already
       // folded into try_lock_lifetime_exclusive, which returns Unsupported ONLY
-      // for a proven no-lock medium and Conflict for every ambiguous errno.
+      // for a proven no-lock medium and Ambiguous for every ambiguous errno.
       if (probe == LockResult::Acquired) {
         // Holding the EXCLUSIVE lifetime lock (I1): no peer holds the shared
         // one.  Two more proofs, both REQUIRED, before we unlink:
@@ -1944,7 +2086,8 @@ void gc_superseded_volumes(const std::vector<Volume*>& live_volumes,
 // in one of three places: past the shared lock (the lifetime probe conflicts),
 // inside the init lock (the init try-lock conflicts), or before the init lock
 // (it waits, then finds that the name is no longer its inode, fails with
-// OpenRetry::kInodeMismatch, and Cache::start() opens again).
+// OpenRetry::kFileRemoved, or kInodeMismatch when it only attaches, and
+// Cache::start() opens again).
 //
 // Windows needs neither lock: every opener keeps a handle for as long as it
 // uses the volume, so an open that allows no sharing succeeds only when no
@@ -1971,6 +2114,21 @@ bool reclaim_fs_name_is_local(const std::string& f_fstypename) {
   return f_fstypename == "apfs" || f_fstypename == "hfs" ||
          f_fstypename == "ufs" || f_fstypename == "zfs" ||
          f_fstypename == "tmpfs";
+}
+
+bool fs_magic_is_copy_on_write(uint64_t f_type) {
+  switch (f_type) {
+    case 0x9123683E:  // Btrfs
+    case 0x2FC12FC1:  // ZFS
+    case 0xCA451A4E:  // bcachefs
+      return true;
+    default:
+      return false;
+  }
+}
+
+bool fs_name_is_copy_on_write(const std::string& f_fstypename) {
+  return f_fstypename == "zfs";
 }
 
 bool reclaim_owner_allows(const std::set<uint32_t>& owners, uint32_t file_uid,
@@ -2885,8 +3043,52 @@ std::chrono::milliseconds Volume::automatic_open_wait(
   return std::min<std::chrono::milliseconds>(wait, kLongestAutomaticOpenWait);
 }
 
+namespace {
+
+// True when the filesystem of `fd` is known to be a copy-on-write one.
+bool is_on_copy_on_write_fs([[maybe_unused]] int fd) {
+#ifdef CYCLONE_TEST_SEAMS
+  if (const uint64_t magic = Volume::s_volume_fs_magic_for_test.load();
+      magic != 0) {
+    return fs_magic_is_copy_on_write(magic);
+  }
+#endif
+#ifdef _WIN32
+  return false;
+#else
+  struct statfs fs{};
+  if (::fstatfs(fd, &fs) != 0) {
+    return false;
+  }
+#if defined(__linux__)
+  // Through 32 bits, as in reclaim_directory_is_local.
+  return fs_magic_is_copy_on_write(static_cast<uint32_t>(fs.f_type));
+#else
+  return fs_name_is_copy_on_write(fs.f_fstypename);
+#endif
+#endif
+}
+
+#ifndef _WIN32
+CreatedFile created_file(const struct stat& st) {
+#ifdef __APPLE__
+  const struct timespec& changed = st.st_ctimespec;
+#else
+  const struct timespec& changed = st.st_ctim;
+#endif
+  return {{st.st_dev, st.st_ino}, changed.tv_sec, changed.tv_nsec};
+}
+#else
+// Only an ambiguous lock error asks for it, and Windows has none.
+CreatedFile created_file(const CYCLONE_STAT_STRUCT& /*st*/) { return {}; }
+#endif
+
+}  // namespace
+
 std::expected<void, CacheError> Volume::open() {
   _last_open_retry = OpenRetry::kNone;
+  // For this attempt only: later the same inode can be another file.
+  const auto created_before = std::exchange(_created_empty, std::nullopt);
   if (_fd >= 0) {
     return make_unexpected(CacheError::AlreadyOpen);
   }
@@ -2988,6 +3190,7 @@ std::expected<void, CacheError> Volume::open() {
 
   _reset_gate_degraded.store(false, std::memory_order_relaxed);
   _whole_file_map_failed.store(false, std::memory_order_relaxed);
+  _copy_on_write_fs = is_on_copy_on_write_fs(_fd);
 
   // the two-stage open above only picks the CREATOR of the file
   // -- it does not order a non-creator against the creator's initialization
@@ -3023,8 +3226,19 @@ std::expected<void, CacheError> Volume::open() {
     wait.deadline = std::chrono::steady_clock::now() + wait.limit;
   }
   InitLockKind init_lock = InitLockKind::None;
-  const LockResult locked = acquire_init_lock(_fd, init_lock, wait.deadline);
+  const LockResult locked = acquire_init_lock(_fd, init_lock, wait.deadline,
+                                              _unlocked_open_on_ambiguous_lock);
   if (locked != LockResult::Acquired) {
+#ifndef _WIN32
+    if (struct stat st{}; locked == LockResult::Ambiguous &&
+                          ::fstat(_fd, &st) == 0 && st.st_size == 0) {
+      // After check_volume_file(), which can change the owner.
+      const CreatedFile file = created_file(st);
+      if (created_new || created_before == file) {
+        _created_empty = file;  // see open_locked
+      }
+    }
+#endif
     close();
     if (locked == LockResult::Conflict) {
       // Never go ahead without the lock: its holder may be writing the layout.
@@ -3036,12 +3250,29 @@ std::expected<void, CacheError> Volume::open() {
                    static_cast<double>(wait.limit.count()) / 1000.0);
       return make_unexpected(CacheError::Timeout);
     }
+    if (locked == LockResult::Ambiguous) {
+      // As for the lifetime lock: Cache::start() retries, and on its last
+      // attempt accepts the other kind of lock, which it counts.
+      _last_open_retry = OpenRetry::kAmbiguousLock;
+    }
     return make_unexpected(CacheError::IoError);
   }
+#ifndef _WIN32
+  if (init_lock == InitLockKind::Flock && _unlocked_open_on_ambiguous_lock) {
+    _lock_degraded_open = true;
+  }
+#endif
 
-  auto result = open_locked(created_new);
+  auto result = open_locked(created_new, created_before);
   release_init_lock(_fd, init_lock);
   if (!result) {
+#ifndef _WIN32
+    if (struct stat st{}; !attaches() &&
+                          _last_open_retry == OpenRetry::kInodeMismatch &&
+                          ::fstat(_fd, &st) == 0 && st.st_nlink == 0) {
+      _last_open_retry = OpenRetry::kFileRemoved;
+    }
+#endif
     close();
     _volume_size = _config.size;  // nothing is open: no size from a file
   }
@@ -3119,7 +3350,8 @@ std::expected<void, CacheError> Volume::check_attach(
 // validation/allocation, header validation, reset when needed, and stripe
 // (directory) initialization.  Error paths return without cleanup; open()
 // releases the lock and closes the volume on failure.
-std::expected<void, CacheError> Volume::open_locked(bool created_new) {
+std::expected<void, CacheError> Volume::open_locked(
+    bool created_new, const std::optional<CreatedFile>& created_before) {
   CYCLONE_STAT_STRUCT st;
   if (CYCLONE_FSTAT(_fd, &st) < 0) {
     return make_unexpected(CacheError::IoError);
@@ -3307,7 +3539,17 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
     provenance = ResetProvenance::FreshInode;
   } else if (needs_reset) {
     const LockResult ex = try_lock_lifetime_exclusive(_fd);
-    if (ex == LockResult::Unsupported) {
+    // Where every lock call fails with an unclear error, only the last attempt
+    // goes on, and by then the file exists.  It still counts as new if an
+    // earlier attempt of this same open sequence created it and it is still
+    // empty: it is this opener's own file, as with created_new above.  Its
+    // change time has to be the same too, not only its inode number.  Every
+    // other file is refused here, an empty one included.
+    if (ex == LockResult::Ambiguous && _lock_degraded_open && st.st_size == 0 &&
+        created_before && *created_before == created_file(st)) {
+      created_new = true;
+      provenance = ResetProvenance::FreshInode;
+    } else if (ex == LockResult::Unsupported) {
       // The reset gate FAILS CLOSED on ambiguity: try_lock_lifetime_exclusive
       // returns Unsupported ONLY for a PROVEN no-lock-support medium (POSIX:
       // EINVAL / ENOTSUP / EOPNOTSUPP; Win32: ERROR_NOT_SUPPORTED /
@@ -3377,6 +3619,13 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
     }
   }
 
+  // Without multi-process mode every process keeps its own directory and
+  // write position, so two of them write over each other's documents.  Not
+  // refused: the old and the new process of a restart overlap like this.
+  const bool shared_unawares = !needs_reset && !created_new &&
+                               !_mp_config.enabled &&
+                               lifetime_held_by_another(_fd);
+
   // Extending and resetting a file start here and nowhere else, and only for
   // an opener that does not just attach, whatever the checks above concluded.
   if (attach &&
@@ -3407,7 +3656,7 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
   // probe (holding_exclusive), or -- for created_new / degraded -- with no
   // peer possible.
   if (needs_reset) {
-    auto reset_result = reset();
+    auto reset_result = reset(/*had_content=*/st.st_size != 0);
     if (!reset_result) {
       if (holding_exclusive) {
         unlock_lifetime(_fd);
@@ -3566,7 +3815,27 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
   }
 #endif
 
-  return init_stripes(exclusive_open);
+  auto opened = init_stripes(exclusive_open);
+  if (opened && shared_unawares) {
+    std::fprintf(stderr,
+                 "cyclone: another process (or another cache in this one) "
+                 "already has volume %s open, and multi-process mode is off: "
+                 "they do not see each other's entries and overwrite them. "
+                 "Expected for a moment during a restart; otherwise enable "
+                 "multi-process mode or use a path per process\n",
+                 _config.path.c_str());
+  }
+#ifdef _WIN32
+  if (opened && !attach) {
+    // Writes through a mapping leave the file's modification time alone, and
+    // an open without a size takes the newest file.  Best effort.
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    (void)SetFileTime(reinterpret_cast<HANDLE>(_get_osfhandle(_fd)), nullptr,
+                      nullptr, &now);
+  }
+#endif
+  return opened;
 }
 
 void Volume::wait_for_handle_calls() noexcept {
@@ -3696,7 +3965,7 @@ std::expected<void, CacheError> Volume::write_header(
   return {};
 }
 
-std::expected<void, CacheError> Volume::reset() {
+std::expected<void, CacheError> Volume::reset(bool had_content) {
   if (_fd < 0) {
     return make_unexpected(CacheError::NotInitialized);
   }
@@ -3785,6 +4054,13 @@ std::expected<void, CacheError> Volume::reset() {
     stripe_offset += stripe_size;
   }
 
+  // The header below vouches for the zeroed directories, so after a power
+  // loss it must not be there without them: an old directory behind it would
+  // be adopted.  A new file has no old directory.
+  if (had_content && !flush_data()) {
+    return make_unexpected(CacheError::IoError);
+  }
+
   // publish the header LAST, after the directory region has
   // been zeroed, making a valid header an init-complete marker for reset():
   // a creator that dies mid-reset leaves a missing/invalid header behind,
@@ -3810,7 +4086,8 @@ std::expected<void, CacheError> Volume::reset() {
     return write_result;
   }
 
-  // Sync to ensure the header and zeroed directory are on disk
+  // Sync to ensure the header and zeroed directory are on disk.  A failure
+  // is harmless: without this header the next open resets again.
   fsync_fd();
 
   return {};
@@ -3948,8 +4225,9 @@ std::expected<void, CacheError> Volume::init_stripes(bool exclusive) {
   // death from a stall in any PID namespace.  Idempotent across reset().
   // Attached even when no slot could be claimed (no locks here, all taken,
   // or no fork handlers): the attachment still probes peers, and stats()
-  // reports the missing slot (write_lock_liveness_unregistered).  The next
-  // open() attaches, and so tries to claim, again.
+  // reports the missing slot (write_lock_liveness_unregistered).  A claim
+  // that failed for a reason that can pass is retried now and then
+  // (WriterLiveness::slot_for); the next open() tries again in any case.
   if (use_mmap_dir &&
       !_writer_liveness_attached.load(std::memory_order_relaxed)) {
     (void)_writer_liveness.attach(_fd, _config.path);
@@ -4044,7 +4322,8 @@ std::expected<void, CacheError> Volume::init_stripes(bool exclusive) {
       // unaligned offsets and SIGBUS the atomic_ref header RMW on ARM64 -- fail
       // closed to data_offset instead.
       if (saved_write_pos > 0 && saved_write_pos >= stripe->data_offset &&
-          saved_write_pos <= offset + stripe_size && saved_write_pos % 8 == 0) {
+          saved_write_pos <= offset + stripe_size &&
+          is_aligned_cursor(saved_write_pos)) {
         stripe->write_pos = saved_write_pos;
       } else {
         stripe->write_pos = stripe->data_offset;
@@ -4057,6 +4336,10 @@ std::expected<void, CacheError> Volume::init_stripes(bool exclusive) {
       // peer's borrow or in-flight wrap would be torn out from under it.
       if (exclusive) {
         stripe->mmap_directory->reset_reader_state_exclusive();
+        // A writer killed while it held the write lock left it taken.
+        // Freed only if its holder is proven dead; any other holder is left
+        // to the waiters' time limit, as always.
+        (void)stripe->mmap_directory->recover_dead_write_lock();
         // The readers' positional guard reads the SHARED cursor, so a
         // persisted value the check above refused (crash-torn, misaligned,
         // out of bounds) is repaired there too, not only in write_pos.
@@ -4531,7 +4814,8 @@ std::expected<ReadHandle, CacheError> Volume::read_sync(const CacheKey& key) {
 
           uint64_t doc_offset = stripe->offset + dir_entry.offset();
 
-          size_t map_size = dir_entry.approx_size();
+          size_t map_size =
+              map_length_within(*stripe, doc_offset, dir_entry.approx_size());
           auto mapped = _mapped_file->map_region(doc_offset, map_size,
                                                  MappedFile::MapMode::ReadOnly);
           if (!mapped) {
@@ -4847,7 +5131,8 @@ std::expected<void, CacheError> Volume::remove_sync(const CacheKey& key) {
 
     uint64_t doc_offset = stripe->offset + candidate.dir_offset;
 
-    size_t map_size = candidate.approx_size;
+    size_t map_size =
+        map_length_within(*stripe, doc_offset, candidate.approx_size);
     auto mapped = _mapped_file->map_region(doc_offset, map_size,
                                            MappedFile::MapMode::ReadOnly);
     if (!mapped) {
@@ -5682,7 +5967,7 @@ uint64_t Volume::ns_until_forced_wrap(const Stripe* stripe,
 }
 
 std::expected<Volume::WriteSlot, CacheError> Volume::allocate_write_slot(
-    Stripe* stripe, size_t doc_size) {
+    Stripe* stripe, size_t doc_size, const WriteSlot* wrap_from) {
   // v6: round the reservation up to 8 bytes so every document starts on an
   // 8-byte boundary.  The in-place header RMW sites store hit_count /
   // next_alternate_offset / last_access through std::atomic_ref on the shared
@@ -5709,7 +5994,16 @@ std::expected<Volume::WriteSlot, CacheError> Volume::allocate_write_slot(
   // only after the fill completes.
   bool has_write_lock = false;
   MmapDirectory::WriteLockToken write_token;
-  if (stripe->use_mmap_directory && stripe->mmap_directory) {
+  if (wrap_from != nullptr) {
+    // The caller's reservation, with its lock (if any) still held, so the
+    // cursor is the one adopted for it.
+    write_token = wrap_from->write_token;
+    has_write_lock = wrap_from->holds_write_lock;
+    if (has_write_lock &&
+        !stripe->mmap_directory->revalidate_write_lock(write_token)) {
+      return make_unexpected(CacheError::Busy);  // the caller counts it
+    }
+  } else if (stripe->use_mmap_directory && stripe->mmap_directory) {
     write_token = stripe->mmap_directory->acquire_write_lock();
     if (!write_token.acquired) {
       // The capped wait gave up behind live holders that kept changing
@@ -5774,19 +6068,30 @@ std::expected<Volume::WriteSlot, CacheError> Volume::allocate_write_slot(
     // The bounds mirror the recovery guard in init_stripes(): a fresh volume
     // has shared_write_pos == 0, which is below data_offset and correctly
     // rejected, leaving the process-local cursor untouched.
+    //
+    // A misaligned value is damage, and documents placed from it would be
+    // unreadable until the next wrap.  Round it UP: everything reserved so
+    // far lies below it, which is not sure of the process-local cursor.
+    const uint64_t stripe_end = stripe->offset + stripe->size;
     uint64_t shared_pos = stripe->mmap_directory->get_shared_write_pos();
-    if (shared_pos >= stripe->data_offset &&
-        shared_pos <= stripe->offset + stripe->size) {
+    if (shared_pos >= stripe->data_offset && shared_pos <= stripe_end) {
+      if (!is_aligned_cursor(shared_pos)) {
+        shared_pos = std::min((shared_pos + 7u) & ~uint64_t{7}, stripe_end);
+      }
       stripe->write_pos = shared_pos;
     }
   }
 
   uint64_t data_area_start = stripe->data_offset;
   uint64_t data_area_end = stripe->offset + stripe->size;
+  // A failed early wrap leaves the lock to the caller's reservation.
+  const bool release_on_failure = has_write_lock && wrap_from == nullptr;
 
   // Reject documents that can never fit in the data area
   if (doc_size > data_area_end - data_area_start) {
-    if (has_write_lock) stripe->mmap_directory->release_write_lock(write_token);
+    if (release_on_failure) {
+      stripe->mmap_directory->release_write_lock(write_token);
+    }
     return make_unexpected(CacheError::NoSpace);
   }
 
@@ -5797,14 +6102,15 @@ std::expected<Volume::WriteSlot, CacheError> Volume::allocate_write_slot(
   std::optional<uint64_t> retained_pass;
   if (stripe->retain) {
     retained_pass =
-        retention_prepare(stripe, doc_size, has_write_lock, write_token);
+        retention_prepare(stripe, doc_size, has_write_lock, write_token,
+                          /*early_wrap=*/wrap_from != nullptr);
     if (!retained_pass) {
-      if (has_write_lock) {
+      if (release_on_failure) {
         stripe->mmap_directory->release_write_lock(write_token);
       }
       return make_unexpected(CacheError::NoSpace);
     }
-  } else if (doc_size > available) {
+  } else if (wrap_from != nullptr || doc_size > available) {
     // Need to wrap around.  Wrap-intent flag + lease gate.
     //
     // The intent flag is stored (seq_cst) BEFORE the gate loads (lease
@@ -5837,11 +6143,15 @@ std::expected<Volume::WriteSlot, CacheError> Volume::allocate_write_slot(
     writer_seam(WriterSeam::kAfterIntentSet);
     // Flush mode: the wrap exposes the whole previous pass at once, so it is
     // gated over every chunk (N = 1: the one slot every borrow counts in).
-    if (!lease_gate(stripe, 0, stripe->chunks, /*episode=*/true)) {
+    // An early wrap is optional, so it only ever defers: no episode, no force.
+    if (!lease_gate(stripe, 0, stripe->chunks,
+                    /*episode=*/wrap_from == nullptr)) {
       set_wrap_intent(stripe, false);
-      _wraps_deferred_by_lease.fetch_add(1, std::memory_order_relaxed);
-      _writes_dropped_by_lease.fetch_add(1, std::memory_order_relaxed);
-      if (has_write_lock) {
+      if (wrap_from == nullptr) {  // else the full disk dropped the write
+        _wraps_deferred_by_lease.fetch_add(1, std::memory_order_relaxed);
+        _writes_dropped_by_lease.fetch_add(1, std::memory_order_relaxed);
+      }
+      if (release_on_failure) {
         stripe->mmap_directory->release_write_lock(write_token);
       }
       return make_unexpected(CacheError::NoSpace);
@@ -6008,6 +6318,49 @@ std::expected<Volume::WriteSlot, CacheError> Volume::allocate_write_slot(
   return slot;
 }
 
+bool Volume::wrap_on_full_disk(Stripe* stripe, const WriteSlot& slot,
+                               size_t doc_size, int fill_error) {
+  if (!is_disk_full(fill_error) || !slot.deferred_publish) {
+    return false;
+  }
+  // There, the blocks behind the cursor cannot be written again either: a
+  // wrap would only cost the documents in them.
+  if (_copy_on_write_fs) {
+    return false;
+  }
+  // How long the disk has been full here.  In the pass in which the shortage
+  // began, a cursor past the last refused write means that some process stored
+  // a document in the meantime, however small: the disk had room, and this is
+  // a new shortage.  In a later pass it says nothing below where that write
+  // would have ended, because the stripe has blocks there.
+  const uint64_t now = steady_now_ns();
+  const uint64_t pass = stripe->pass_of(stripe->exposure_gen());
+  if (stripe->disk_full_since_ns == 0 ||
+      slot.write_offset >= stripe->disk_full_end ||
+      (pass == stripe->disk_full_pass &&
+       slot.write_offset > stripe->disk_full_offset)) {
+    stripe->disk_full_since_ns = now;
+    stripe->disk_full_pass = pass;
+  }
+  stripe->disk_full_offset = slot.write_offset;
+  stripe->disk_full_end = slot.new_write_pos;
+  // Enough must lie behind the cursor to be worth going around in.  This is
+  // also the limit on how often it happens: the next early wrap comes only
+  // after that much has been written again.  And where rewriting a block
+  // needs a new one after all (a copy-on-write filesystem that open() could
+  // not recognize, a snapshot), the first write after the wrap fails too and
+  // the stripe stays at its start, with no more wraps.
+  const uint64_t area = stripe->offset + stripe->size - stripe->data_offset;
+  const uint64_t worthwhile =
+      std::max<uint64_t>(stripe->retain ? 2 * stripe->chunk_size : area / 32,
+                         4 * uint64_t{doc_size});
+  if (slot.write_offset - stripe->data_offset < worthwhile ||
+      now - stripe->disk_full_since_ns < kDiskFullGraceNs) {
+    return false;
+  }
+  return allocate_write_slot(stripe, doc_size, &slot).has_value();
+}
+
 std::expected<void, CacheError> Volume::commit_write_slot(Stripe* stripe,
                                                           const WriteSlot& slot,
                                                           bool fill_ok) {
@@ -6021,6 +6374,9 @@ std::expected<void, CacheError> Volume::commit_write_slot(Stripe* stripe,
   // simply left un-advanced and reused by the next writer, which holds
   // stripe->mutex and (multi-process) re-syncs its local cursor from the
   // unchanged shared cursor.
+  if (fill_ok && slot.new_write_pos > stripe->disk_full_end) {
+    stripe->disk_full_since_ns = 0;  // the disk has room again
+  }
   if (!slot.deferred_publish) {
     // Pre-F6 demonstrator path already advanced + released at reservation.
     return {};
@@ -6084,6 +6440,7 @@ VolumeStats Volume::stats() const {
   result.writes = _writes.load();
   result.evictions = _evictions.load();
   result.directory_syncs = _directory_syncs.load();
+  result.directory_sync_failures = _directory_sync_failures.load();
   result.fsyncs = _fsyncs.load();
   result.readahead_hints_issued = _readahead_hints.load();
   result.cold_readahead_hints =
@@ -6325,14 +6682,19 @@ std::expected<void, CacheError> Volume::commit_write(
     return make_unexpected(CacheError::Closed);
   }
   WrittenRange written;
-  auto result = commit_write_impl(stripe, key, header, content, &written);
+  bool restart = false;
+  auto result =
+      commit_write_impl(stripe, key, header, content, &written, &restart);
+  if (restart) {  // at most once: the second attempt cannot ask again
+    result = commit_write_impl(stripe, key, header, content, &written, nullptr);
+  }
   start_write_behind(written);  // stripe mutex released by now
   return result;
 }
 
 std::expected<void, CacheError> Volume::commit_write_impl(
     Stripe* stripe, const CacheKey& key, std::span<const std::byte> header,
-    std::span<const std::byte> content, WrittenRange* written) {
+    std::span<const std::byte> content, WrittenRange* written, bool* restart) {
   if (stripe == nullptr) {
     return make_unexpected(CacheError::NotInitialized);
   }
@@ -6415,32 +6777,49 @@ std::expected<void, CacheError> Volume::commit_write_impl(
 #ifdef _WIN32
   auto map_result = _mapped_file->map_region(write_offset, doc_size + tail_fill,
                                              MappedFile::MapMode::ReadWrite);
-  bool fill_ok = map_result.has_value();
-  if (fill_ok) {
-    std::memcpy(map_result->data(), doc_head.data(), doc_head.size());
-    if (!tail.empty()) {
-      std::memcpy(map_result->data() + doc_head.size(), tail.data(),
-                  tail.size());
-    }
-    std::memset(map_result->data() + doc_size, 0, tail_fill);
-    if (_config.sync_on_write) {
-      _mapped_file->sync(*map_result, MappedFile::SyncMode::Sync);
-    }
+  int fill_error = EIO;
+  bool flushed = true;
+  if (map_result) {
+    fill_error = static_cast<int>(
+        std::max<int64_t>(-fill_write_length(write_offset, doc_size), 0));
+  }
+  if (fill_error == 0 && !fill_mapped({.to = map_result->data(),
+                                       .head = doc_head,
+                                       .tail = tail,
+                                       .zeros = tail_fill})) {
+    fill_error = EIO;
+  }
+  if (fill_error == 0 && _config.sync_on_write) {
+    flushed = !_mapped_file->sync(*map_result, MappedFile::SyncMode::Sync);
+  }
+  if (map_result) {
     _mapped_file->unmap_region(*map_result);
   }
 #else
-  bool fill_ok = false;
+  int fill_error = 0;
   if (slot.fill_end != 0) {
     const std::array<std::span<const std::byte>, 3> fill_parts{
         std::span<const std::byte>(doc_head), tail,
         std::span<const std::byte>(kZeroPage.data(), tail_fill)};
-    fill_ok = pwritev_parts(_fd, fill_parts, write_offset);
+    fill_error = pwritev_parts(_fd, fill_parts, write_offset);
   } else {
     const std::array<std::span<const std::byte>, 2> fill_parts{
         std::span<const std::byte>(doc_head), tail};
-    fill_ok = pwrite_parts(_fd, fill_parts, write_offset);
+    fill_error = pwrite_parts(_fd, fill_parts, write_offset);
   }
 #endif
+  const bool fill_ok = fill_error == 0;
+  // The disk is full: go on in the blocks this stripe already has.  The wrap
+  // runs under the locks this write holds; the slot then goes back unfilled
+  // and the write starts over, once, at the beginning of the ring.
+  if (restart != nullptr &&
+      wrap_on_full_disk(stripe, slot, doc_size, fill_error)) {
+    [[maybe_unused]] const auto released =
+        commit_write_slot(stripe, slot, /*fill_ok=*/false);
+    slot_releaser.disarm();
+    *restart = true;
+    return make_unexpected(CacheError::Busy);  // the caller retries
+  }
   // The range for the write-behind (VolumeConfig::write_behind), started by
   // commit_write once the stripe mutex is released.  Large documents only;
   // the document's own bytes (start_write_behind drops its last, shared
@@ -6502,9 +6881,14 @@ std::expected<void, CacheError> Volume::commit_write_impl(
     // point a newer live entry of this key at them.  The first publish
     // round's wrap fence (snap_at_commit) gives up then.
     lock.unlock();
-    fsync_fd();
+    const bool flushed = flush_data();
     lock.lock();
 #endif
+    if (!flushed) {
+      // Not durable, so not published: the bytes stay dead space, like any
+      // fill whose insert never ran, and the key keeps what it had.
+      return make_unexpected(CacheError::IoError);
+    }
   }
 
   // Calculate offset relative to stripe start for directory entry
@@ -6893,7 +7277,7 @@ bool Volume::advance_frontier(Stripe* stripe, uint64_t pass, uint64_t from,
 
 std::optional<uint64_t> Volume::retention_prepare(
     Stripe* stripe, size_t doc_size, bool has_write_lock,
-    const MmapDirectory::WriteLockToken& write_token) {
+    const MmapDirectory::WriteLockToken& write_token, bool early_wrap) {
   const uint64_t n = stripe->chunks;
   const uint64_t data_area_start = stripe->data_offset;
   const uint64_t data_area_end = stripe->offset + stripe->size;
@@ -6904,7 +7288,17 @@ std::optional<uint64_t> Volume::retention_prepare(
   uint64_t pass = gen / (n + 1);
   uint64_t f = std::min<uint64_t>(gen % (n + 1), n);
 
-  if (doc_size > data_area_end - stripe->write_pos) {
+  // An early wrap that could not place its document would give up the rest
+  // of the previous pass for nothing, so look at the borrows first.  Only a
+  // look: the gate that protects them is the advance below, as always.
+  if (early_wrap && !lease_gate(stripe, 0,
+                                static_cast<uint32_t>(chunk_index_ceil(
+                                    stripe, data_area_start + doc_size)),
+                                /*episode=*/false)) {
+    return std::nullopt;
+  }
+
+  if (early_wrap || doc_size > data_area_end - stripe->write_pos) {
     // WRAP.  Ungated: it overwrites nothing.  It makes the tail of the
     // previous pass (chunks >= f) unreachable -- by the exposure formula
     // that tail counts as exposed from now on, so a borrow held there sees
@@ -6945,12 +7339,15 @@ std::optional<uint64_t> Volume::retention_prepare(
   };
   // MANDATORY advance (S2): exactly the chunks this document needs.  It is
   // the only step that runs the deferral episode (clock, published force
-  // deadline, ceiling force).
+  // deadline, ceiling force); after an early wrap, which is optional, not
+  // even this one does.
   if (need > frontier_abs(f)) {
     const uint64_t t = chunk_index_ceil(stripe, need);
-    if (!advance_frontier(stripe, pass, f, t, /*episode=*/true)) {
-      _advances_deferred_by_lease.fetch_add(1, std::memory_order_relaxed);
-      _writes_dropped_by_lease.fetch_add(1, std::memory_order_relaxed);
+    if (!advance_frontier(stripe, pass, f, t, /*episode=*/!early_wrap)) {
+      if (!early_wrap) {  // else the full disk dropped the write
+        _advances_deferred_by_lease.fetch_add(1, std::memory_order_relaxed);
+        _writes_dropped_by_lease.fetch_add(1, std::memory_order_relaxed);
+      }
       return std::nullopt;
     }
     f = t;
@@ -8008,27 +8405,48 @@ std::expected<void, CacheError> Volume::commit_alternate_write_once(
 #ifdef _WIN32
   auto map_result = _mapped_file->map_region(
       write_offset, fill.size() + tail_fill, MappedFile::MapMode::ReadWrite);
-  bool fill_ok = map_result.has_value();
-  if (fill_ok) {
-    std::memcpy(map_result->data(), fill.data(), fill.size());
-    std::memset(map_result->data() + fill.size(), 0, tail_fill);
-    if (_config.sync_on_write) {
-      _mapped_file->sync(*map_result, MappedFile::SyncMode::Sync);
-    }
+  int fill_error = EIO;
+  bool flushed = true;
+  if (map_result) {
+    fill_error = static_cast<int>(
+        std::max<int64_t>(-fill_write_length(write_offset, fill.size()), 0));
+  }
+  if (fill_error == 0 && !fill_mapped({.to = map_result->data(),
+                                       .head = fill,
+                                       .tail = {},
+                                       .zeros = tail_fill})) {
+    fill_error = EIO;
+  }
+  if (fill_error == 0 && _config.sync_on_write) {
+    flushed = !_mapped_file->sync(*map_result, MappedFile::SyncMode::Sync);
+  }
+  if (map_result) {
     _mapped_file->unmap_region(*map_result);
   }
 #else
-  bool fill_ok = false;
+  int fill_error = 0;
   if (slot.fill_end != 0) {
     const std::array<std::span<const std::byte>, 2> fill_parts{
         std::span<const std::byte>(fill),
         std::span<const std::byte>(kZeroPage.data(), tail_fill)};
-    fill_ok = pwritev_parts(_fd, fill_parts, write_offset);
+    fill_error = pwritev_parts(_fd, fill_parts, write_offset);
   } else {
-    ssize_t written = pwrite(_fd, fill.data(), fill.size(), write_offset);
-    fill_ok = !(written < 0 || static_cast<size_t>(written) != fill.size());
+    const std::array<std::span<const std::byte>, 1> fill_parts{
+        std::span<const std::byte>(fill)};
+    fill_error = pwrite_parts(_fd, fill_parts, write_offset);
   }
 #endif
+  const bool fill_ok = fill_error == 0;
+  // The disk is full, as in commit_write_impl.  Starting over also resolves
+  // the chain again, which the wrap made retained (or, in flush mode, gone).
+  if (allow_restart &&
+      wrap_on_full_disk(stripe, slot, fill.size(), fill_error)) {
+    [[maybe_unused]] const auto released =
+        commit_write_slot(stripe, slot, /*fill_ok=*/false);
+    slot_releaser.disarm();
+    *restart = true;
+    return make_unexpected(CacheError::Busy);  // the caller retries
+  }
   // The range for the write-behind, as in commit_write: the whole slot
   // (carried nodes and head, not the tail fill) when the head is a large
   // document.
@@ -8073,8 +8491,11 @@ std::expected<void, CacheError> Volume::commit_alternate_write_once(
     // Another process can still wrap the stripe while this flush runs (the
     // write lock is released); the wrap fence before the publish below
     // covers it.
-    fsync_fd();
+    const bool flushed = flush_data();
 #endif
+    if (!flushed) {
+      return make_unexpected(CacheError::IoError);  // as in commit_write_impl
+    }
   }
 
   if (carry_forward) {
@@ -8378,7 +8799,8 @@ Volume::list_alternates_sync(const CacheKey& key) {
 
           uint64_t doc_offset = stripe->offset + dir_entry.offset();
 
-          size_t alt_map_size = dir_entry.approx_size();
+          size_t alt_map_size =
+              map_length_within(*stripe, doc_offset, dir_entry.approx_size());
           auto mapped = _mapped_file->map_region(doc_offset, alt_map_size,
                                                  MappedFile::MapMode::ReadOnly);
           if (!mapped) {
@@ -8436,8 +8858,10 @@ Volume::list_alternates_sync(const CacheKey& key) {
                  chain_depth < Document::kMaxChainTraversalDepth) {
             constexpr size_t kInitialMapSize =
                 Document::kHeaderSize + static_cast<size_t>(64 * 1024);
-            auto doc = map_document(*_mapped_file, current_offset,
-                                    kInitialMapSize, stripe->size, true);
+            auto doc = map_document(
+                *_mapped_file, current_offset,
+                map_length_within(*stripe, current_offset, kInitialMapSize),
+                stripe->size, true);
             if (!doc) {
               chain_incomplete = true;
               break;
@@ -8619,9 +9043,10 @@ std::expected<ReadHandle, CacheError> Volume::read_alternate_sync(
 
           uint64_t doc_offset = stripe->offset + dir_entry.offset();
 
-          auto mapped =
-              _mapped_file->map_region(doc_offset, dir_entry.approx_size(),
-                                       MappedFile::MapMode::ReadOnly);
+          const uint64_t head_map_size =
+              map_length_within(*stripe, doc_offset, dir_entry.approx_size());
+          auto mapped = _mapped_file->map_region(doc_offset, head_map_size,
+                                                 MappedFile::MapMode::ReadOnly);
           if (!mapped) {
             return true;
           }
@@ -8635,7 +9060,7 @@ std::expected<ReadHandle, CacheError> Volume::read_alternate_sync(
           // If the directory's approx_size underestimates the actual document
           // length, remap with the correct size.  This can happen because
           // DirEntry encodes sizes in a compact format that caps at ~256KB.
-          if (reader.document().len > dir_entry.approx_size()) {
+          if (reader.document().len > head_map_size) {
             if (reader.document().len > stripe->size) {
               _mapped_file->unmap_region(*mapped);
               return true;  // Skip corrupted entry
@@ -8686,8 +9111,10 @@ std::expected<ReadHandle, CacheError> Volume::read_alternate_sync(
                  chain_depth < Document::kMaxChainTraversalDepth) {
             constexpr size_t kInitialMapSize =
                 Document::kHeaderSize + static_cast<size_t>(64 * 1024);
-            auto doc = map_document(*_mapped_file, current_offset,
-                                    kInitialMapSize, stripe->size, true);
+            auto doc = map_document(
+                *_mapped_file, current_offset,
+                map_length_within(*stripe, current_offset, kInitialMapSize),
+                stripe->size, true);
             if (!doc) {
               chain_incomplete = true;
               break;
@@ -8823,7 +9250,8 @@ std::expected<ReadHandle, CacheError> Volume::read_alternate_sync(
             _mapped_file->unmap_region(*mapped);
             return false;
           }
-          uint64_t map_size = content_len + kMapOverhead;
+          uint64_t map_size = map_length_within(*stripe, selected_offset,
+                                                content_len + kMapOverhead);
 
           auto selected_mapped = _mapped_file->map_region(
               selected_offset, map_size, MappedFile::MapMode::ReadOnly);
@@ -9665,7 +10093,9 @@ std::expected<void, CacheError> Volume::update_hit_count_sync(
         uint64_t doc_offset = stripe->offset + dir_entry.offset();
 
         auto mapped = _mapped_file->map_region(
-            doc_offset, dir_entry.approx_size(), MappedFile::MapMode::ReadOnly);
+            doc_offset,
+            map_length_within(*stripe, doc_offset, dir_entry.approx_size()),
+            MappedFile::MapMode::ReadOnly);
         if (!mapped) {
           return true;  // Continue to next candidate
         }
@@ -9799,7 +10229,18 @@ int Volume::fsync_fd() const {
   }
 #endif
   _fsyncs.fetch_add(1, std::memory_order_relaxed);
+#ifdef CYCLONE_TEST_SEAMS
+  if (const int error = s_fsync_errno_for_test.load(std::memory_order_relaxed);
+      error != 0) {
+    errno = error;
+    return -1;
+  }
+#endif
   return CYCLONE_FSYNC(_fd);
+}
+
+bool Volume::flush_data() const {
+  return fsync_fd() == 0 || !is_flush_failure(errno);
 }
 
 std::expected<void, CacheError> Volume::fsync_volume() const {
@@ -9860,8 +10301,10 @@ std::expected<void, CacheError> Volume::fsync_volume() const {
 //   (F_FULLFSYNC would).  We accept the weaker guarantee: the bounded-loss
 //   window widens by whatever the drive cache holds.
 // - Windows: FlushFileBuffers on the file handle alone does NOT flush dirty
-//   mapped-view pages; each directory view needs FlushViewOfFile followed by
-//   FlushFileBuffers (MappedFile::sync(SyncMode::Sync) does both).
+//   mapped-view pages, and documents are stored through a view too.  So the
+//   data areas get FlushViewOfFile, then one FlushFileBuffers makes them
+//   durable, and only then each directory view gets FlushViewOfFile followed
+//   by FlushFileBuffers (MappedFile::sync(SyncMode::Sync) does both).
 std::expected<void, CacheError> Volume::sync_directory() const {
   if (_fd < 0) {
     return make_unexpected(CacheError::NotInitialized);
@@ -9869,18 +10312,41 @@ std::expected<void, CacheError> Volume::sync_directory() const {
 
   bool failed = false;
 
-#ifndef _WIN32
+#ifdef _WIN32
+  // Documents are stored through the mapped view here, and FlushFileBuffers
+  // does not write a view's dirty pages: hand those to the file first.
+  for (const auto& stripe : _stripes) {
+    auto region = _mapped_file->map_region(
+        stripe->data_offset,
+        stripe->offset + stripe->size - stripe->data_offset,
+        MappedFile::MapMode::ReadWrite);
+    if (!region) {
+      failed = true;
+      continue;
+    }
+    if (_mapped_file->sync(*region, MappedFile::SyncMode::Async)) {
+      failed = true;
+    }
+    _mapped_file->unmap_region(*region);
+  }
+#endif
   // Data-before-directory: fsync the data fd FIRST so pwrite'd document data
   // (and, on Linux, any mmap-dirtied inode pages) is durable before we publish
   // the directory entries that point at it below.  With per-write fsync gone
   // this ordering is what keeps a crash-surviving append entry
   // pointing at durable data, so a torn/unsynced append degrades to a miss
-  // rather than a dangling entry.  (Windows flushes data as part of each
-  // region's FlushFileBuffers, so no separate step is needed there.)
+  // rather than a dangling entry.
   if (!fsync_volume().has_value()) {
     failed = true;
   }
-#endif
+  if (failed) {
+    // The data may not be on disk, so do not push the entries that point at
+    // it there either.  The next interval tries again, but a success then does
+    // not prove that this data arrived: the system can have dropped the pages
+    // it failed to write.  The checksum turns such a document into a miss.
+    note_directory_sync_failure();
+    return make_unexpected(CacheError::IoError);
+  }
 
   // Best-effort across stripes: attempt every region each cycle, remember
   // the first failure, report it at the end.  The next interval retries.
@@ -9900,10 +10366,27 @@ std::expected<void, CacheError> Volume::sync_directory() const {
   }
 
   if (failed) {
+    note_directory_sync_failure();
     return make_unexpected(CacheError::IoError);
   }
   _directory_syncs.fetch_add(1, std::memory_order_relaxed);
   return {};
+}
+
+void Volume::note_directory_sync_failure() const {
+  _directory_sync_failures.fetch_add(1, std::memory_order_relaxed);
+  // One line per volume and hour: a failing disk fails every interval.
+  constexpr uint64_t kQuietNs = uint64_t{3600} * 1'000'000'000;
+  const uint64_t now = steady_now_ns();
+  uint64_t last = _sync_failure_logged_ns.load(std::memory_order_relaxed);
+  if ((last == 0 || now - last >= kQuietNs) &&
+      _sync_failure_logged_ns.compare_exchange_strong(
+          last, now, std::memory_order_relaxed)) {
+    std::fprintf(stderr,
+                 "cyclone: could not flush volume %s to disk; a crash can lose "
+                 "recently cached entries\n",
+                 _config.path.c_str());
+  }
 }
 
 }  // namespace cyclone

@@ -306,6 +306,11 @@ std::optional<uint32_t> fingerprint_major(const std::string &stem);
 bool reclaim_fs_magic_is_local(uint64_t f_type);
 bool reclaim_fs_name_is_local(const std::string &f_fstypename);
 
+// The filesystems known to write changed file data to new blocks, so that
+// rewriting a part of a file needs free space.  Same two kinds of name.
+bool fs_magic_is_copy_on_write(uint64_t f_type);
+bool fs_name_is_copy_on_write(const std::string &f_fstypename);
+
 // How many files one reclaim pass over a directory checks at most.
 inline constexpr size_t kMaxReclaimCandidates = 1024;
 
@@ -316,6 +321,15 @@ using FileIdentity = std::pair<dev_t, ino_t>;
 #else
 using FileIdentity = std::pair<uint64_t, uint64_t>;
 #endif
+
+// A file that an open created, with its change time: an inode number can be
+// used again.
+struct CreatedFile {
+  FileIdentity identity;
+  int64_t changed_sec = 0;
+  int64_t changed_nsec = 0;
+  bool operator==(const CreatedFile &) const = default;
+};
 
 // Reclaim's owner rule (POSIX): the file belongs to one of `owners`, or to
 // root when this process is root and the file has a valid volume header.
@@ -674,6 +688,14 @@ struct Stripe {
   // atomic is authoritative.
   std::atomic<uint32_t> local_wrap_deferred_deadline_ms{0};
 
+  // A full disk seen by this process's writers (Volume::wrap_on_full_disk):
+  // since when (steady-clock ns; 0 = not) and in which pass that began, and
+  // the start and end of the last refused document.  Guarded by `mutex`.
+  uint64_t disk_full_since_ns = 0;
+  uint64_t disk_full_pass = 0;
+  uint64_t disk_full_offset = 0;
+  uint64_t disk_full_end = 0;
+
   std::shared_mutex mutex;
 
   // Current write cursor (ABSOLUTE, i.e. stripe->offset..offset+size) for the
@@ -986,8 +1008,9 @@ struct VolumeStats {
   uint64_t reads = 0;
   uint64_t writes = 0;
   uint64_t evictions = 0;
-  uint64_t directory_syncs = 0;  // Completed sync_directory() calls
-  uint64_t fsyncs = 0;           // Total raw fd fsyncs performed
+  uint64_t directory_syncs = 0;          // Completed sync_directory() calls
+  uint64_t directory_sync_failures = 0;  // Failed ones
+  uint64_t fsyncs = 0;                   // Total raw fd fsyncs performed
 
   // Large-document readahead hints actually issued on the disk read path
   // (see VolumeConfig::readahead_min_bytes).  Counts only the hints that
@@ -1619,6 +1642,19 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // file, as another process's would.
   static inline std::atomic<const std::function<void()> *>
       s_fsync_hook_for_test{nullptr};
+  // While nonzero, fsync_fd() fails with this errno instead of flushing.
+  static inline std::atomic<int> s_fsync_errno_for_test{0};
+  // When set, asked before every write of a document's fill.  A negative
+  // result makes the write fail with that errno; a result below `length`
+  // makes it a short write of that many bytes (POSIX pwrite only).  Return
+  // `length` for a normal write.  Called on the writing thread with the
+  // stripe mutex and, in multi-process mode, the write lock held.
+  using FillWriteHook = std::function<int64_t(uint64_t offset, size_t length)>;
+  static inline std::atomic<const FillWriteHook *> s_fill_write_hook_for_test{
+      nullptr};
+  // Nonzero: open() takes this as the filesystem type of the volume file (a
+  // statfs f_type magic, on every platform) instead of asking the kernel.
+  static inline std::atomic<uint64_t> s_volume_fs_magic_for_test{0};
 #endif
 
   // Pause points of the handle-call / close() handshake (see HandleCall in
@@ -1711,6 +1747,10 @@ class Volume : public std::enable_shared_from_this<Volume> {
     kNone,
     kLockConflict,      // the shared lifetime lock met an exclusive holder
     kInodeMismatch,     // the file at the path was replaced during the open
+    kFileRemoved,       // the same, the opened file has no name left, and this
+                        // opener may create another one: there is nothing to
+                        // wait for.  One that only attaches gets
+                        // kInodeMismatch, as its owner needs time for that
     kAmbiguousLock,     // the lock call failed with an error that does not
                         // prove the filesystem lacks locks (ENOLCK, ...)
     kSharingViolation,  // Windows: another handle allows no sharing
@@ -1762,6 +1802,13 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // s_shared_lock_errno_for_test (POSIX) and decrements it.
   static inline std::atomic<int> s_shared_lock_failures_for_test{0};
   static inline std::atomic<int> s_shared_lock_errno_for_test{0};
+  // The same for the init lock: each attempt that would take the byte-range
+  // lock fails with s_init_lock_errno_for_test instead (POSIX).
+  static inline std::atomic<int> s_init_lock_failures_for_test{0};
+  static inline std::atomic<int> s_init_lock_errno_for_test{0};
+  // Nonzero: every call that would take a byte-range lock on either byte,
+  // shared or exclusive, fails with this errno (POSIX).
+  static inline std::atomic<int> s_all_locks_errno_for_test{0};
   // Opens that hold a descriptor and are about to take the init lock.
   static inline std::atomic<int> s_opens_at_init_lock_for_test{0};
   // Called once (and cleared) by the next open that has its descriptor and
@@ -1903,6 +1950,9 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // the platform fsync.  Centralizes fsync accounting so the per-write
   // fsync convoy is observable.
   int fsync_fd() const;
+  // fsync_fd() for a caller that goes on only when the bytes are safe: false
+  // on a failure, true also where the filesystem has no flush.
+  bool flush_data() const;
 
   // Flush the persistent (mmap'd) directory pages to disk.  Called
   // periodically (every CacheConfig::directory_sync_interval) to bound the
@@ -1913,6 +1963,8 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // authoritative durability contract lives on the implementation in
   // volume.cpp.
   std::expected<void, CacheError> sync_directory() const;
+  // Counts a failed sync_directory() and says so on stderr, now and then.
+  void note_directory_sync_failure() const;
 
   // Called by WriteHandle to commit data (internal use)
   std::expected<void, CacheError> commit_write(
@@ -2028,6 +2080,10 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // gate exclusively).
   OpenRetry _last_open_retry = OpenRetry::kNone;
   bool _unlocked_open_on_ambiguous_lock = false;
+  // The file that this open sequence created and left empty, because it could
+  // not get the init lock (an ambiguous error, POSIX).  Each open() takes it,
+  // and keeps it for the next one only if it ends in the same way.
+  std::optional<CreatedFile> _created_empty;
   // See set_open_wait().
   struct OpenWait {
     std::chrono::steady_clock::time_point deadline;
@@ -2037,6 +2093,9 @@ class Volume : public std::enable_shared_from_this<Volume> {
   bool _lock_degraded_open = false;
   // See VolumeStats::whole_file_map_failed.  A GAUGE: cleared on every open().
   std::atomic<bool> _whole_file_map_failed{false};
+  // The volume file is on a filesystem known to be copy-on-write.  Set by
+  // open() before any write.
+  bool _copy_on_write_fs = false;
   // Monotonic COUNTERS of resets that actually wiped data, split by the gate
   // state they ran under (see ResetProvenance in volume.cpp).  Unlike the gauge
   // above they are NEVER cleared on open() -- a reset that already happened
@@ -2256,6 +2315,8 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // that the periodic directory sync actually ran; used by the power-loss
   // regression test.
   mutable std::atomic<uint64_t> _directory_syncs{0};
+  mutable std::atomic<uint64_t> _directory_sync_failures{0};
+  mutable std::atomic<uint64_t> _sync_failure_logged_ns{0};  // 0 = never
 
   // Total raw fd fsyncs performed by this volume (init + per-write when
   // sync_on_write is set + removal + periodic directory sync).  Instrument
@@ -2522,8 +2583,23 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // F6: reserves the byte range but returns WITHOUT advancing the guard-
   // visible write cursor and (multi-process) WITH THE WRITE LOCK STILL HELD;
   // the caller pwrites, then calls commit_write_slot().  See WriteSlot.
-  std::expected<WriteSlot, CacheError> allocate_write_slot(Stripe *stripe,
-                                                           size_t doc_size);
+  //
+  // `wrap_from` (wrap_on_full_disk only): a reservation still held.  Wrap
+  // early instead of using it: the same wrap under the same locks, but the
+  // gate only ever defers, never forces.  On failure the lock stays with that
+  // reservation; on success the slot returned replaces it.
+  std::expected<WriteSlot, CacheError> allocate_write_slot(
+      Stripe *stripe, size_t doc_size, const WriteSlot *wrap_from = nullptr);
+
+  // The fill of `slot` failed with `fill_error`, and the stripe's locks are
+  // still held.  If the reason is a full disk (or quota) that lasts, and the
+  // stripe has enough blocks behind its cursor, wrap it early so that caching
+  // goes on in those.  True: it wrapped.  Either way the caller gives the slot
+  // back with commit_write_slot(fill_ok = false).
+  bool wrap_on_full_disk(Stripe *stripe, const WriteSlot &slot, size_t doc_size,
+                         int fill_error);
+  // How long a disk must have been full before that costs cached documents.
+  static constexpr uint64_t kDiskFullGraceNs = 5'000'000'000;
 
   // F6: run by BOTH commit paths AFTER the pwrite (and the optional
   // sync_on_write fsync).  On fill_ok it advances the guard-visible write
@@ -2814,11 +2890,13 @@ class Volume : public std::enable_shared_from_this<Volume> {
   Stripe *select_stripe(const CacheKey &key);
   // Body of open() that runs under the exclusive cross-process init
   // lock; see volume.cpp.
-  std::expected<void, CacheError> open_locked(bool created_new);
+  std::expected<void, CacheError> open_locked(
+      bool created_new, const std::optional<CreatedFile> &created_before);
   // Clear all data and write a fresh header.  open_locked() only, before
   // any stripe or handle exists: it has none of close()'s teardown
   // handshake, so on an open volume it would rewrite what live handles use.
-  std::expected<void, CacheError> reset();
+  // `had_content`: the file may hold an older volume's directories.
+  std::expected<void, CacheError> reset(bool had_content);
   // `exclusive` = this opener proved it has no live peer (it holds the
   // exclusive lifetime lock, or created the inode): only then may it touch
   // the shared reader-exclusion state (see repair_wrap_state).
@@ -2980,7 +3058,9 @@ class Volume : public std::enable_shared_from_this<Volume> {
       WrittenRange *written);
   std::expected<void, CacheError> commit_write_impl(
       Stripe *stripe, const CacheKey &key, std::span<const std::byte> header,
-      std::span<const std::byte> content, WrittenRange *written);
+      std::span<const std::byte> content, WrittenRange *written, bool *restart);
+  // *restart (null on the second attempt): the disk was full, the stripe has
+  // wrapped and nothing was written; the caller runs the commit again.
   // Write-behind (VolumeConfig::write_behind, issue #43): start the kernel's
   // write-back of `range` without waiting for it.  Called with no lock held.
   void start_write_behind(const WrittenRange &range);
@@ -2997,10 +3077,11 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // advance that exposes exactly the chunks this document needs, then the
   // optional EARLY advance that keeps a Q/2 runway.  Returns the pass the
   // reservation belongs to, or nullopt when the mandatory advance was
-  // deferred by a live borrow (the caller drops the fill).
+  // deferred by a live borrow (the caller drops the fill).  `early_wrap`:
+  // wrap although the document would fit, and never force a borrow.
   std::optional<uint64_t> retention_prepare(
       Stripe *stripe, size_t doc_size, bool has_write_lock,
-      const MmapDirectory::WriteLockToken &write_token);
+      const MmapDirectory::WriteLockToken &write_token, bool early_wrap);
   // One gated frontier move from index `from` to `to` in pass `pass`:
   // intent -> gate over chunks [from, to) -> G store -> intent clear.
   // `episode` = the mandatory advance (deferral clock, deadline, ceiling

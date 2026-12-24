@@ -48,6 +48,10 @@ endif()
 if(CYCLONE_ENABLE_ASAN AND NOT MSVC)
   add_compile_options(-fsanitize=address -fno-omit-frame-pointer)
   add_link_options(-fsanitize=address)
+elseif(CYCLONE_ENABLE_ASAN)
+  message(WARNING
+    "CYCLONE_ENABLE_ASAN has no effect with MSVC: this build is not "
+    "instrumented")
 endif()
 
 # libFuzzer harnesses (fuzz/).  Clang-only: needs -fsanitize=fuzzer.  When on,
@@ -240,6 +244,9 @@ if(CYCLONE_BUILD_TESTS)
     tests/integration/test_usurped_fill.cpp
     tests/integration/test_seqlock_read_wait.cpp
     tests/integration/test_sync_on_write_overlap.cpp
+    tests/integration/test_volume_durability.cpp
+    tests/integration/test_disk_full.cpp
+    tests/integration/test_volume_end.cpp
     tests/integration/test_phase_lock_scope.cpp
     tests/integration/test_write_reserve.cpp
     tests/integration/test_tail_fill.cpp
@@ -250,6 +257,9 @@ if(CYCLONE_BUILD_TESTS)
     tests/integration/test_write_lock_liveness.cpp
     tests/integration/test_exit_with_open_cache.cpp
     tests/integration/test_fork_storm.cpp
+    tests/integration/test_unusual_start.cpp
+    tests/unit/test_mapped_fill.cpp
+    tests/unit/test_steady_condition.cpp
     tests/integration/test_shared_mapping_writes.cpp
     tests/unit/test_signal_child.cpp
     tests/support/sigchld_default.cpp
@@ -295,10 +305,10 @@ if(CYCLONE_BUILD_TESTS)
   # property, the skip mapping included, is the same for both halves.
   catch_discover_tests(cyclone-tests TEST_SPEC "~[serial]"
                      PROPERTIES SKIP_REGULAR_EXPRESSION
-                     "test cases: +1 . +1 skipped")
+                     "test cases: +1 .( +0 passed .)? +1 skipped")
   catch_discover_tests(cyclone-tests TEST_SPEC "[serial]"
                      PROPERTIES SKIP_REGULAR_EXPRESSION
-                     "test cases: +1 . +1 skipped" RUN_SERIAL TRUE)
+                     "test cases: +1 .( +0 passed .)? +1 skipped" RUN_SERIAL TRUE)
 
   # Helper peer for the spawn-based reset-gate tests.  A separate image (never
   # a re-exec of cyclone-tests): Catch2WithMain owns that binary's main(),

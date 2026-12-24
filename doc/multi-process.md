@@ -142,6 +142,15 @@ When multi-process mode is disabled (default), an in-memory directory is used:
 - Directory lost on process restart
 - No cross-process sharing
 
+Only one process may use a volume in this mode. Two that have the same path
+open, or a parent and a child that both go on using a cache opened before the
+fork, do not see each other's entries and overwrite them. With checksums on
+(the default) an overwritten entry reads as a miss, so the cost is a cache that
+keeps losing entries. A second open is not refused, because the old and the new process of
+a restart overlap in this way for a moment. It prints one warning
+(`another process ... already has volume ... open`). If the processes are meant
+to run side by side, enable multi-process mode or give each its own path.
+
 ## Stripe Ownership
 
 Stripes are assigned to processes using round-robin:
@@ -351,8 +360,9 @@ fork from *inside* a pass cannot be made to work:
 Nothing in the library forks from inside a pass, and with no application
 code inside a pass nothing else can.
 
-The child keeps the inherited `Cache` for reads and writes and gets no
-background threads: hit counts are flushed on thresholds only, the periodic
+In multi-process mode (and only there) parent and child may both go on using
+the cache. The child keeps the inherited `Cache` for reads and writes and gets
+no background threads: hit counts are flushed on thresholds only, the periodic
 directory sync remains the parent's, the optimization engine is not
 available. `stop()` and the destructor in the child join nothing and take
 no lock inherited from the parent. Threads of the application are outside
@@ -367,9 +377,10 @@ fails leaves the process without a slot (5 s escalation), but a server that
 accepts locks without keeping them across a client or server restart is
 not detected.
 
-**Without a slot.** A process that holds no slot (all 251 taken,
-byte-range locks unsupported on the filesystem, the file replaced by name)
-stores the plain token. A waiter never probes such a holder: it is never
+**Without a slot.** A process that holds no slot (all 251 taken, no free file
+descriptor, byte-range locks unsupported on the filesystem, the file replaced
+by name) stores the plain token. In the first two cases it tries again on a
+write, at most once every 30 seconds. A waiter never probes such a holder: it is never
 proven dead, and if it dies holding the lock the waiter recovers it only by
 the 5 s escalation. `VolumeStats::write_lock_liveness_unregistered` reports
 that state.

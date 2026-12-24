@@ -74,89 +74,63 @@ void cleanup_temp_file(const std::string &path) {
 // Checksums must be verified on reads even without multi-process enabled,
 // so that on-disk corruption is detected rather than silently returned.
 
+// The directory of a single-process cache lives in memory only, so the damage
+// has to land while the cache is open: after a reopen every read is a miss
+// anyway.  POSIX only: it writes to the volume file behind the open cache.
+
+#ifndef _WIN32
 TEST_CASE("Single-process checksum detects corruption",
           "[production][integrity]") {
-  std::string path = get_temp_path("sp_checksum");
-  CacheKey key("sp-checksum-key");
-  std::vector<std::byte> data(1024, std::byte{0xAA});
+  const std::string path = get_temp_path("sp_checksum");
+  const CacheKey damaged("sp-checksum-key");
+  const CacheKey intact("sp-checksum-intact");
+  const std::vector<std::byte> data(1024, std::byte{0xAA});
 
-  // Write entry in single-process mode (no multi-process config)
-  {
-    CacheConfig config;
-    config.enable_hit_tracking = false;
-
-    auto cache = Cache::create(config);
-    REQUIRE(cache.has_value());
-    (*cache)->add_volume(path, static_cast<size_t>(10 * 1024 * 1024));
-    REQUIRE((*cache)->start().has_value());
-
-    auto wh = (*cache)->write_sync(key, data.size());
+  CacheConfig config;
+  config.enable_hit_tracking = false;
+  config.ram_cache_size = 0;  // every read goes to the volume
+  auto created = Cache::create(config);
+  REQUIRE(created.has_value());
+  auto &cache = *created;
+  REQUIRE(cache->add_volume(path, static_cast<size_t>(10 * 1024 * 1024))
+              .has_value());
+  REQUIRE(cache->start().has_value());
+  for (const CacheKey &key : {damaged, intact}) {
+    auto wh = cache->write_sync(key, data.size());
     REQUIRE(wh.has_value());
     REQUIRE(wh->write_sync(data).has_value());
     REQUIRE(wh->close_sync().has_value());
-
-    // Verify readable
-    auto rh = (*cache)->read_sync(key);
-    REQUIRE(rh.has_value());
-
-    (*cache)->stop();
   }
 
-  // Corrupt data region
+  auto alternates = cache->list_alternates_sync(damaged);
+  REQUIRE(alternates.has_value());
+  REQUIRE(alternates->size() == 1);
+  const uint64_t offset =
+      (*alternates)[0].disk_offset + Document::kHeaderSize + 500;
+  const auto payload = static_cast<std::streamoff>(offset);
   {
-    std::fstream file(fp(path, static_cast<size_t>(10 * 1024 * 1024), false),
+    std::fstream file(cache->volume_files().at(0).file_path,
                       std::ios::in | std::ios::out | std::ios::binary);
     REQUIRE(file.is_open());
-
-    file.seekg(0, std::ios::end);
-    auto file_size = file.tellg();
-
-    // Corrupt the last 30% of the file
-    auto corrupt_start =
-        static_cast<std::streamoff>(static_cast<double>(file_size) * 0.7);
-    std::vector<char> garbage(256, 'Z');
-    for (auto pos = corrupt_start; pos < file_size; pos += 512) {
-      file.seekp(pos);
-      std::streamsize to_write =
-          std::min(static_cast<std::streamsize>(garbage.size()),
-                   static_cast<std::streamsize>(file_size - pos));
-      file.write(garbage.data(), to_write);
-    }
+    // The byte about to be damaged is payload written above.
+    file.seekg(payload);
+    REQUIRE(file.get() == 0xAA);
+    file.seekp(payload);
+    file.put('\x55');
     file.close();
+    REQUIRE_FALSE(file.fail());
   }
 
-  // Reopen in single-process mode and read — should detect corruption
   {
-    CacheConfig config;
-    config.enable_hit_tracking = false;
-
-    auto cache = Cache::create(config);
-    REQUIRE(cache.has_value());
-    (*cache)->add_volume(path, static_cast<size_t>(10 * 1024 * 1024));
-    REQUIRE((*cache)->start().has_value());
-
-    auto rh = (*cache)->read_sync(key);
-    if (rh.has_value()) {
-      // If the read succeeded, the corruption didn't hit our document
-      // — verify the content is actually correct
-      auto content = rh->content();
-      bool content_matches = (content.size() == data.size());
-      if (content_matches) {
-        content_matches =
-            (std::memcmp(content.data(), data.data(), data.size()) == 0);
-      }
-      REQUIRE(content_matches);
-    } else {
-      // Should be Corrupted or NotFound (if directory was also corrupted)
-      REQUIRE((rh.error() == CacheError::Corrupted ||
-               rh.error() == CacheError::NotFound));
-    }
-
-    (*cache)->stop();
+    auto rh = cache->read_sync(damaged);
+    REQUIRE_FALSE(rh.has_value());
+    REQUIRE(rh.error() == CacheError::Corrupted);
+    REQUIRE(cache->read_sync(intact).has_value());
   }
-
+  cache->stop();
   cleanup_temp_file(path);
 }
+#endif  // !_WIN32
 
 // =============================================================================
 // PR-2: Checksum verification with non-empty headers

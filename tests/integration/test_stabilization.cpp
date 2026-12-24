@@ -1785,7 +1785,7 @@ TEST_CASE("Full chain corruption returns error",
 }
 
 // =============================================================================
-// A persisted shared write cursor below the stripe is repaired at open
+// An invalid persisted shared write cursor is repaired at open
 // =============================================================================
 // After a crash the mmap'd directory pages reach the disk in any order, so
 // the directory header can carry a cursor older than the entries beside it
@@ -1796,7 +1796,7 @@ TEST_CASE("Full chain corruption returns error",
 // guard admitted every same-phase entry, including the ones the next forward
 // fill overwrites in place.  The repaired cursor sits at the data start, so
 // every surviving entry is now ahead of it and reads as a miss.
-TEST_CASE("Reopen repairs a persisted shared write cursor below the stripe",
+TEST_CASE("Reopen repairs an invalid persisted shared write cursor",
           "[stabilization][multiprocess][powerloss]") {
   constexpr size_t kVolumeSize = static_cast<size_t>(10) * 1024 * 1024;
   // Stripe 0 starts right after the 64-byte volume header; the directory
@@ -1804,12 +1804,13 @@ TEST_CASE("Reopen repairs a persisted shared write cursor below the stripe",
   constexpr std::streamoff kSharedWritePosOffset = 64 + 24;
   const std::vector<std::byte> data(512, std::byte{0x5A});
 
-  // Below the data start, past the end of the volume, and far out of bounds:
-  // every refused value must be repaired, never trusted.
-  for (const uint64_t rewound :
-       {uint64_t{0}, uint64_t{32}, uint64_t{kVolumeSize + 8},
-        uint64_t{1} << 40}) {
-    INFO("persisted cursor rewound to " << rewound);
+  // Below the data start, past the end of the volume, far out of bounds, and
+  // in range but not a multiple of 8 (documents start 8-aligned): every
+  // refused value must be repaired, never trusted.  The last one is the
+  // persisted cursor plus 4, filled in below.
+  constexpr uint64_t kMisaligned = UINT64_MAX;
+  for (uint64_t rewound : {uint64_t{0}, uint64_t{32}, uint64_t{kVolumeSize + 8},
+                           uint64_t{1} << 40, kMisaligned}) {
     const std::string path = get_temp_path("cursor_rewind");
     cleanup_temp_file(path);
 
@@ -1846,9 +1847,15 @@ TEST_CASE("Reopen repairs a persisted shared write cursor below the stripe",
       file.seekg(kSharedWritePosOffset);
       file.read(reinterpret_cast<char *>(&persisted), sizeof(persisted));
       REQUIRE(persisted > 64);  // the layout assumption above holds
+      if (rewound == kMisaligned) {
+        REQUIRE(persisted % 8 == 0);
+        rewound = persisted + 4;
+        REQUIRE(rewound < kVolumeSize);
+      }
       file.seekp(kSharedWritePosOffset);
       file.write(reinterpret_cast<const char *>(&rewound), sizeof(rewound));
     }
+    INFO("persisted cursor changed to " << rewound);
 
     {
       auto cache = open_cache();

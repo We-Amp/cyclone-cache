@@ -6,7 +6,6 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -16,6 +15,7 @@
 
 #include "cyclone/alternate.hpp"
 #include "cyclone/key.hpp"
+#include "steady_condition.hpp"
 #include "thread_shard.hpp"
 
 namespace cyclone {
@@ -268,7 +268,7 @@ class HitTracker {
   // only when the pending set leaves zero (at most once per flush cycle)
   // or on an over-limit hand-off, never on an ordinary hit.
   std::mutex _wake_mutex;
-  std::condition_variable _wake_cv;
+  SteadyCondition _wake_cv;
   // True once the flush thread exists; _thread_epoch is the fork epoch it
   // was started in (and _thread_pid its process).  A forked child sees
   // another epoch or PID and never touches

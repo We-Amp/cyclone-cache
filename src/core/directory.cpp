@@ -70,7 +70,7 @@ void sleep_for(std::chrono::nanoseconds d) { std::this_thread::sleep_for(d); }
 // w[2]: tag (12 bits), phase (1 bit), head (1 bit), pinned (1 bit),
 //       reserved (1 bit)
 // w[3]: fill serial (16 bits), see DirEntry::fill_serial
-// w[4]: offset bits 24-39 (16 bits for 40-bit total = 512TB max)
+// w[4]: offset bits 24-39 (40 bits in total: byte offsets below 1 TiB)
 
 uint64_t DirEntry::offset() const {
   uint64_t result = _w[0];

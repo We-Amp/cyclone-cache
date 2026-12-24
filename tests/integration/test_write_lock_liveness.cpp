@@ -23,9 +23,12 @@
 // writer peer dies holding the write lock) cover the LockFileEx liveness.
 
 #include <catch2/catch_test_macros.hpp>
+#include <chrono>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
+#include <thread>
 
 #include "core/mmap_directory.hpp"
 #include "core/volume.hpp"
@@ -236,10 +239,78 @@ TEST_CASE(
   close_fd(fd);
 }
 
+TEST_CASE(
+    "Write-lock liveness: a process that found every slot taken claims one "
+    "that comes free, at intervals",
+    "[writelock][liveness]") {
+  TempCacheDir tmp("wll_retry");
+  const std::string path = tmp.path("retry.dat");
+  const int fd = open_rw(path);
+  REQUIRE(fd >= 0);
+  WriterLiveness::s_slots_for_test.store(1);
+  for (const bool soon : {false, true}) {
+    CAPTURE(soon);
+    WriterLiveness::s_claim_retry_ms_for_test.store(soon ? 20 : 600000);
+    WriterLiveness holder;
+    WriterLiveness late;
+    CHECK(holder.attach(fd, path));
+    CHECK_FALSE(late.attach(fd, path));
+    std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    CHECK(late.slot_for() == WriterLiveness::kNoSlot);  // still taken
+    holder.detach();
+    if (soon) {
+      // The attempt above started a new interval.
+      std::this_thread::sleep_for(std::chrono::milliseconds(40));
+    }
+    CHECK(late.slot_for() == (soon ? 0 : WriterLiveness::kNoSlot));
+  }
+  WriterLiveness::s_claim_retry_ms_for_test.store(0);
+  WriterLiveness::s_slots_for_test.store(0);
+  close_fd(fd);
+}
+
+TEST_CASE(
+    "Write-lock liveness: a claim that can never succeed is not tried again",
+    "[writelock][liveness]") {
+  TempCacheDir tmp("wll_permanent");
+  const std::string path = tmp.path("permanent.dat");
+  const int fd = open_rw(path);
+  REQUIRE(fd >= 0);
+  WriterLiveness::s_claim_retry_ms_for_test.store(1);
+  const auto stays_without = [](WriterLiveness &liveness) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    CHECK(liveness.slot_for() == WriterLiveness::kNoSlot);
+  };
+  {
+    INFO("no fork handlers");
+    WriterLiveness liveness;
+    WriterLiveness::s_fork_handlers_fail_for_test.store(true);
+    CHECK_FALSE(liveness.attach(fd, path));
+    WriterLiveness::s_fork_handlers_fail_for_test.store(false);
+    stays_without(liveness);
+  }
+#ifndef _WIN32
+  {
+    INFO("another file under the name");
+    WriterLiveness liveness;
+    const std::string other = tmp.path("other.dat");
+    const int other_fd = open_rw(other);
+    REQUIRE(other_fd >= 0);
+    CHECK_FALSE(liveness.attach(fd, other));
+    std::filesystem::rename(path, other);  // now it would match
+    stays_without(liveness);
+    close_fd(other_fd);
+  }
+#endif
+  WriterLiveness::s_claim_retry_ms_for_test.store(0);
+  close_fd(fd);
+}
+
 #ifndef _WIN32
 
 #include <signal.h>
 #include <sys/mman.h>
+#include <sys/resource.h>
 #include <sys/wait.h>
 
 #include <atomic>
@@ -261,6 +332,33 @@ TEST_CASE(
 
 using Clock = std::chrono::steady_clock;
 using Ms = std::chrono::milliseconds;
+
+TEST_CASE(
+    "Write-lock liveness: a process that was out of descriptors claims a "
+    "slot once it has some",
+    "[writelock][liveness]") {
+  TempCacheDir tmp("wll_emfile");
+  const std::string path = tmp.path("emfile.dat");
+  const int fd = open_rw(path);
+  REQUIRE(fd >= 0);
+  struct rlimit original{};
+  REQUIRE(::getrlimit(RLIMIT_NOFILE, &original) == 0);
+  WriterLiveness liveness;
+  WriterLiveness::s_claim_retry_ms_for_test.store(20);
+
+  struct rlimit none = original;
+  none.rlim_cur = 0;  // every open() fails with EMFILE
+  REQUIRE(::setrlimit(RLIMIT_NOFILE, &none) == 0);
+  const bool claimed = liveness.attach(fd, path);
+  const bool restored = ::setrlimit(RLIMIT_NOFILE, &original) == 0;
+  REQUIRE(restored);
+  CHECK_FALSE(claimed);
+  std::this_thread::sleep_for(Ms{40});
+  CHECK(liveness.slot_for() != WriterLiveness::kNoSlot);
+  WriterLiveness::s_claim_retry_ms_for_test.store(0);
+  liveness.detach();
+  close_fd(fd);
+}
 
 namespace {
 

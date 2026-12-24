@@ -39,8 +39,8 @@ namespace cyclone {
 // Converts a UTF-8 path (the encoding embedders pass in) to UTF-16 for the
 // wide Win32 file APIs, so non-ASCII directory and file names survive instead
 // of being mangled through the ANSI code page. Returns false when the input is
-// not valid UTF-8; callers then fall back to the ANSI API with the original
-// bytes.
+// not valid UTF-8.  Cache::add_volume() refuses such a volume path, because
+// utf8_to_path() throws for it.
 inline bool utf8_path_to_wide(const std::string& utf8, std::wstring& out) {
   out.clear();
   if (utf8.empty()) {

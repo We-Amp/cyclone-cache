@@ -7,6 +7,14 @@
 // via the persistent mmap (note: Cache::read_sync never populates the CLFUS
 // RAM tier — only the alternate read path puts — so even with the RAM tier
 // on, every read exercises the miss side of CLFUS plus the volume path).
+// The "alternate" mode reads through Cache::read_alternate_sync instead, which
+// does fill the RAM tier: with the working set inside it the table shows the
+// RAM hit path, and the hit rate column says how much of it.  Use 1 entry for
+// a single hot key, many for a spread; "ramoff" gives the comparison.
+//
+// Usage: concurrent_read_bench [entries] [content bytes] [seconds per point]
+//        [threads, 0 = sweep] [volume MB] [ramon|ramoff]
+//        [retain|flush|default] [plain|alternate]
 // No I/O in the hot path, so flat or collapsing throughput => read-path
 // contention, not storage.  Compare the per-binary scaling%% column across
 // builds — and quote 1T alongside: single-thread wins (e.g. the CRC
@@ -23,6 +31,7 @@
 #include <thread>
 #include <vector>
 
+#include "cyclone/alternate.hpp"
 #include "cyclone/cache.hpp"
 #include "cyclone/key.hpp"
 
@@ -58,13 +67,15 @@ int main(int argc, char *argv[]) {
   // Optional 7th argument: "retain" / "flush" picks the eviction mode
   // (default: the library default).
   const std::string mode_arg = argc > 7 ? std::string(argv[7]) : "";
+  const bool alternate = argc > 8 && std::string(argv[8]) == "alternate";
 
   std::cout << "Concurrent read scaling benchmark\n"
             << "  entries=" << num_entries << " content=" << content_size
             << "B (working set ~"
             << (num_entries * content_size) / (size_t{1024} * 1024)
             << " MB, RAM-resident), seconds/point=" << seconds_per_point
-            << "\n\n";
+            << "\n  reads through "
+            << (alternate ? "read_alternate_sync" : "read_sync") << "\n\n";
 
   std::cout << "  volume=" << cache_size_mb << " MB (stripe floor 128MB => ~"
             << (cache_size_mb / 128 > 0 ? cache_size_mb / 128 : 1)
@@ -107,11 +118,21 @@ int main(int argc, char *argv[]) {
       wh->close_sync();
     }
   }
-  for (size_t i = 0; i < num_entries; ++i) {
-    CacheKey key("bench-key-" + std::to_string(i));
-    auto rh = cache->read_sync(key);
+  const DefaultStorageSelector selector;
+  const AlternateSelectionContext ctx;
+  auto read_one = [&](const CacheKey &key) {
+    auto rh = alternate ? cache->read_alternate_sync(key, selector, ctx)
+                        : cache->read_sync(key);
     if (rh.has_value()) {
       [[maybe_unused]] auto c = rh->content();
+      return true;
+    }
+    return false;
+  };
+  // Two passes: the RAM tier may admit an object only once it was seen before.
+  for (int pass = 0; pass < 2; ++pass) {
+    for (size_t i = 0; i < num_entries; ++i) {
+      (void)read_one(CacheKey("bench-key-" + std::to_string(i)));
     }
   }
 
@@ -126,7 +147,12 @@ int main(int argc, char *argv[]) {
     keys.emplace_back("bench-key-" + std::to_string(i));
   }
 
-  auto run_point = [&](int nthreads) -> double {
+  struct Point {
+    double reads_per_sec = 0.0;
+    double ram_hit_percent = 0.0;
+  };
+  auto run_point = [&](int nthreads) -> Point {
+    const CacheStats before = cache->stats();
     std::atomic<bool> go{false}, stop{false};
     std::vector<uint64_t> counts(nthreads, 0);
     std::vector<std::thread> threads;
@@ -139,10 +165,7 @@ int main(int argc, char *argv[]) {
         }
         uint64_t local = 0;
         while (!stop.load(std::memory_order_relaxed)) {
-          const CacheKey &key = keys[dist(rng)];
-          auto rh = cache->read_sync(key);
-          if (rh.has_value()) {
-            [[maybe_unused]] auto c = rh->content();
+          if (read_one(keys[dist(rng)])) {
             ++local;
           }
         }
@@ -160,24 +183,34 @@ int main(int argc, char *argv[]) {
             .count();
     uint64_t total = 0;
     for (auto c : counts) total += c;
-    return total / secs;
+    const CacheStats after = cache->stats();
+    const uint64_t ram_hits = after.ram_cache_hits - before.ram_cache_hits;
+    Point point;
+    point.reads_per_sec = static_cast<double>(total) / secs;
+    if (total != 0) {
+      point.ram_hit_percent =
+          100.0 * static_cast<double>(ram_hits) / static_cast<double>(total);
+    }
+    return point;
   };
 
   if (fixed_threads > 0) {
-    std::printf("fixed %d threads: %.0f reads/sec\n", fixed_threads,
-                run_point(fixed_threads));
+    const Point point = run_point(fixed_threads);
+    std::printf("fixed %d threads: %.0f reads/sec, %.1f%% RAM hits\n",
+                fixed_threads, point.reads_per_sec, point.ram_hit_percent);
     return 0;
   }
-  std::printf("%8s %16s %12s %10s\n", "threads", "reads/sec", "vs 1T",
-              "scaling%");
+  std::printf("%8s %16s %12s %10s %10s\n", "threads", "reads/sec", "vs 1T",
+              "scaling%", "RAM hit%");
   double base = 0.0;
   for (int nt : {1, 2, 4, 8, 16, 32, 64}) {
     if (nt > 2 * (int)std::thread::hardware_concurrency()) break;
-    double rps = run_point(nt);
+    const Point point = run_point(nt);
+    const double rps = point.reads_per_sec;
     if (nt == 1) base = rps;
     double speedup = rps / base;
-    std::printf("%8d %16.0f %11.2fx %9.0f%%\n", nt, rps, speedup,
-                100.0 * speedup / nt);
+    std::printf("%8d %16.0f %11.2fx %9.0f%% %9.1f%%\n", nt, rps, speedup,
+                100.0 * speedup / nt, point.ram_hit_percent);
   }
   std::cout << "\n(scaling% ~100 = linear scaling; collapsing scaling% = lock "
                "contention)\n";

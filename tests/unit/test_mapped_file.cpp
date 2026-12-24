@@ -462,7 +462,12 @@ TEST_CASE("A live Volume can be renamed and deleted by path",
   const std::filesystem::path aside = original.string() + ".aside";
   REQUIRE(MoveFileExW(original.wstring().c_str(), aside.wstring().c_str(), 0) !=
           0);
-  REQUIRE(DeleteFileW(aside.wstring().c_str()) != 0);
+  if (DeleteFileW(aside.wstring().c_str()) == 0) {
+    // On Windows 10, DeleteFileW refuses a file that is still mapped, with
+    // this error.  Missing delete sharing would be ERROR_SHARING_VIOLATION.
+    const DWORD error = GetLastError();
+    REQUIRE(error == ERROR_ACCESS_DENIED);
+  }
 
   auto rh = volume.read_sync(key);
   REQUIRE(rh.has_value());

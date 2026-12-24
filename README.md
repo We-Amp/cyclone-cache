@@ -195,7 +195,9 @@ cmake --preset macos-arm64 && cmake --build --preset macos-arm64
 Windows/vcpkg presets need `VCPKG_ROOT` and build the OpenSSL key hash from
 the vcpkg-provided OpenSSL (they set `CYCLONE_USE_BUNDLED_SHA256=OFF`); every
 other preset uses the bundled SHA-256. The `*-zig` presets disable tests,
-examples, and benchmarks.
+examples, and benchmarks; the `linux-arm64` and `windows-arm64` cross presets
+disable tests, which the build would otherwise run on the host to list them.
+Presets need CMake 3.25 or later.
 
 ### Requirements
 
@@ -218,7 +220,7 @@ examples, and benchmarks.
 | `CYCLONE_BUILD_BENCHMARKS` | ON | Build `cache_benchmark`, `performance_baseline`, `concurrent_read_bench`, `kv_bench`, `kv_churn`, `kv_churn_policy`, `crc32c_bench`, and on Apple `kv_gpu_metal` |
 | `CYCLONE_BUILD_CUDA_BENCHMARKS` | OFF | Also build `kv_gpu_cuda` (needs the CUDA toolkit; not on Windows) |
 | `CYCLONE_BUILD_FUZZERS` | OFF | Build the libFuzzer harnesses in `fuzz/` (Clang only) |
-| `CYCLONE_ENABLE_ASAN` | OFF | AddressSanitizer for a quick local check |
+| `CYCLONE_ENABLE_ASAN` | OFF | AddressSanitizer for a quick local check (GCC and Clang; no effect with MSVC, which gets a warning) |
 | `CYCLONE_USE_BUNDLED_SHA256` | ON | Hash keys with the bundled SHA-256, no crypto library linked. OFF hashes with OpenSSL's libcrypto instead (`find_package(OpenSSL REQUIRED)`). Same digest either way |
 
 ### Key hash backend
@@ -886,6 +888,12 @@ this contract (the authoritative text is on `Cache::start()` /
   written when `hit_flush_threshold` (per key) or the total pending bound is
   reached instead of on a timer; the periodic directory sync is the parent's
   and covers the shared mapping; `optimization_engine()` returns `nullptr`.
+- **Parent and child may both use the cache only in multi-process mode**
+  (`set_multi_process(0, 1)` is enough; C API: `enable_mmap_directory`).
+  Without it each has its own copy of the directory and the write position
+  from the fork on, so they do not see each other's entries and overwrite
+  them. Opening, forking and leaving the cache to one of them, as a daemon
+  whose parent exits does, is fine in either mode.
 - **Teardown in the child is local.** `stop()` there joins nothing and takes
   no lock, and the destructor, a second `stop()`, or exiting without either
   are all safe. Afterwards that `Cache` is finished in the child
@@ -900,10 +908,12 @@ this contract (the authoritative text is on `Cache::start()` /
   covered if another thread forks at that instant. A plugin that needs a
   helper process should start it with `posix_spawn()`, which runs no fork
   handlers; a plain `fork()` in `transform()` also works and waits for the
-  background passes like any other fork.
+  background passes like any other fork. Reset the helper's signal mask
+  (`POSIX_SPAWN_SETSIGMASK`): library threads block the signals sent to the
+  process, and the helper inherits that.
 
-A single-process application is unaffected unless it forks; if it does (to
-spawn a helper, say), the only visible change is the short wait above.
+An application that uses the cache in one process only and forks for something
+else (a helper, say) notices nothing but the short wait above.
 Pinned by `tests/integration/test_fork_storm.cpp`.
 
 ## Security and robustness

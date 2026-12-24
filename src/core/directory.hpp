@@ -17,6 +17,8 @@
 
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 #include <immintrin.h>
+#elif defined(_MSC_VER) && !defined(__clang__) && defined(_M_ARM64)
+#include <intrin.h>  // __yield
 #endif
 
 // TSan annotations for seqlock synchronization on DirEntry fields.
@@ -218,6 +220,8 @@ inline void cpu_pause() noexcept {
   _mm_pause();
 #elif defined(__x86_64__)
   __builtin_ia32_pause();
+#elif defined(_MSC_VER) && !defined(__clang__) && defined(_M_ARM64)
+  __yield();  // MSVC has no GNU inline assembly
 #elif defined(__aarch64__) || defined(_M_ARM64)
   __asm__ volatile("yield" ::: "memory");
 #endif
