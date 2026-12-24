@@ -1629,13 +1629,17 @@ TEST_CASE("Another empty file with the same inode number is refused",
 
   bool reused = false;
   for (int i = 0; i < 50 && !reused; ++i) {
+    // At once, before another process can get the number.
     fs::remove(utf8_to_path(file));
-    // Longer than a tick of the clock that file times come from.
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
     {
       std::ofstream(utf8_to_path(file)) << "";
     }
-    reused = identity_of(file) == identity && changed() != created;
+    if (identity_of(file) == identity) {
+      // Longer than a tick of the clock that file times come from.
+      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      REQUIRE(::chmod(file.c_str(), 0600) == 0);
+      reused = changed() != created;
+    }
   }
   if (!reused) {
     SKIP("no new file got the same inode number and another change time");

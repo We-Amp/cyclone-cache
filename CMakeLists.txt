@@ -305,10 +305,10 @@ if(CYCLONE_BUILD_TESTS)
   # property, the skip mapping included, is the same for both halves.
   catch_discover_tests(cyclone-tests TEST_SPEC "~[serial]"
                      PROPERTIES SKIP_REGULAR_EXPRESSION
-                     "test cases: +1 . +1 skipped")
+                     "test cases: +1 .( +0 passed .)? +1 skipped")
   catch_discover_tests(cyclone-tests TEST_SPEC "[serial]"
                      PROPERTIES SKIP_REGULAR_EXPRESSION
-                     "test cases: +1 . +1 skipped" RUN_SERIAL TRUE)
+                     "test cases: +1 .( +0 passed .)? +1 skipped" RUN_SERIAL TRUE)
 
   # Helper peer for the spawn-based reset-gate tests.  A separate image (never
   # a re-exec of cyclone-tests): Catch2WithMain owns that binary's main(),
