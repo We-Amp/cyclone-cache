@@ -126,7 +126,9 @@ cmake --preset macos-arm64 && cmake --build --preset macos-arm64 && ctest --pres
 Configure presets include `linux-x64`, `linux-arm64`, `macos-arm64`,
 `macos-x64`, `macos-universal`, `windows-x64`, `windows-arm64` (each with a
 `-release` variant) plus `*-zig` cross-compile presets. Windows/vcpkg presets
-need `VCPKG_ROOT`; the `*-zig` presets disable tests/examples/benchmarks.
+need `VCPKG_ROOT`; the `*-zig` presets disable tests/examples/benchmarks and
+the `linux-arm64` / `windows-arm64` cross presets disable tests. Presets need
+CMake 3.25 or later.
 
 ## Reproduce CI locally
 

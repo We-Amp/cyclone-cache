@@ -195,7 +195,9 @@ cmake --preset macos-arm64 && cmake --build --preset macos-arm64
 Windows/vcpkg presets need `VCPKG_ROOT` and build the OpenSSL key hash from
 the vcpkg-provided OpenSSL (they set `CYCLONE_USE_BUNDLED_SHA256=OFF`); every
 other preset uses the bundled SHA-256. The `*-zig` presets disable tests,
-examples, and benchmarks.
+examples, and benchmarks; the `linux-arm64` and `windows-arm64` cross presets
+disable tests, which the build would otherwise run on the host to list them.
+Presets need CMake 3.25 or later.
 
 ### Requirements
 
