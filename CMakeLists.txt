@@ -240,6 +240,7 @@ if(CYCLONE_BUILD_TESTS)
     tests/integration/test_usurped_fill.cpp
     tests/integration/test_seqlock_read_wait.cpp
     tests/integration/test_sync_on_write_overlap.cpp
+    tests/integration/test_disk_full.cpp
     tests/integration/test_volume_end.cpp
     tests/integration/test_phase_lock_scope.cpp
     tests/integration/test_write_reserve.cpp

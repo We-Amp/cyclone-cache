@@ -180,6 +180,15 @@ retained head carries the chain forward instead of linking it (see
 [Alternate Chains](#alternate-chains)). Removing one alternate from a retained
 chain removes the whole entry.
 
+**A full disk.** The volume file is sparse, so a disk or quota that fills up
+shows when a write needs a new block (`IoError`). If that lasts for five
+seconds and the stripe already has a worthwhile span of blocks, the next refused
+write wraps the stripe early and caching goes on inside that span
+(`Volume::wrap_on_full_disk`). Such a wrap is optional: it waits for every
+protected borrow and never forces one. Once there is room, the stripe grows
+again. This does not help where rewriting a block needs a new one, as on a
+copy-on-write filesystem such as Btrfs or ZFS: keep free space there.
+
 **One entry per key.** Under retention two passes resolve at once, so the
 directory must not hold a retained entry and a current entry for the same key.
 Insert elects its victim by full key across both passes. It takes over a

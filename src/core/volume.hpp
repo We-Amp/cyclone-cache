@@ -674,6 +674,12 @@ struct Stripe {
   // atomic is authoritative.
   std::atomic<uint32_t> local_wrap_deferred_deadline_ms{0};
 
+  // A full disk seen by this process's writers (Volume::wrap_on_full_disk):
+  // since when (steady-clock ns; 0 = not), and where the last refused
+  // document would have ended.  Guarded by `mutex`.
+  uint64_t disk_full_since_ns = 0;
+  uint64_t disk_full_end = 0;
+
   std::shared_mutex mutex;
 
   // Current write cursor (ABSOLUTE, i.e. stripe->offset..offset+size) for the
@@ -1619,6 +1625,16 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // file, as another process's would.
   static inline std::atomic<const std::function<void()> *>
       s_fsync_hook_for_test{nullptr};
+  // While nonzero, fsync_fd() fails with this errno instead of flushing.
+  static inline std::atomic<int> s_fsync_errno_for_test{0};
+  // When set, asked before every write of a document's fill.  A negative
+  // result makes the write fail with that errno; a result below `length`
+  // makes it a short write of that many bytes (POSIX pwrite only).  Return
+  // `length` for a normal write.  Called on the writing thread with the
+  // stripe mutex and, in multi-process mode, the write lock held.
+  using FillWriteHook = std::function<int64_t(uint64_t offset, size_t length)>;
+  static inline std::atomic<const FillWriteHook *> s_fill_write_hook_for_test{
+      nullptr};
 #endif
 
   // Pause points of the handle-call / close() handshake (see HandleCall in
@@ -2526,8 +2542,23 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // F6: reserves the byte range but returns WITHOUT advancing the guard-
   // visible write cursor and (multi-process) WITH THE WRITE LOCK STILL HELD;
   // the caller pwrites, then calls commit_write_slot().  See WriteSlot.
-  std::expected<WriteSlot, CacheError> allocate_write_slot(Stripe *stripe,
-                                                           size_t doc_size);
+  //
+  // `wrap_from` (wrap_on_full_disk only): a reservation still held.  Wrap
+  // early instead of using it: the same wrap under the same locks, but the
+  // gate only ever defers, never forces.  On failure the lock stays with that
+  // reservation; on success the slot returned replaces it.
+  std::expected<WriteSlot, CacheError> allocate_write_slot(
+      Stripe *stripe, size_t doc_size, const WriteSlot *wrap_from = nullptr);
+
+  // The fill of `slot` failed with `fill_error`, and the stripe's locks are
+  // still held.  If the reason is a full disk (or quota) that lasts, and the
+  // stripe has enough blocks behind its cursor, wrap it early so that caching
+  // goes on in those.  True: it wrapped.  Either way the caller gives the slot
+  // back with commit_write_slot(fill_ok = false).
+  bool wrap_on_full_disk(Stripe *stripe, const WriteSlot &slot, size_t doc_size,
+                         int fill_error);
+  // How long a disk must have been full before that costs cached documents.
+  static constexpr uint64_t kDiskFullGraceNs = 5'000'000'000;
 
   // F6: run by BOTH commit paths AFTER the pwrite (and the optional
   // sync_on_write fsync).  On fill_ok it advances the guard-visible write
@@ -2984,7 +3015,9 @@ class Volume : public std::enable_shared_from_this<Volume> {
       WrittenRange *written);
   std::expected<void, CacheError> commit_write_impl(
       Stripe *stripe, const CacheKey &key, std::span<const std::byte> header,
-      std::span<const std::byte> content, WrittenRange *written);
+      std::span<const std::byte> content, WrittenRange *written, bool *restart);
+  // *restart (null on the second attempt): the disk was full, the stripe has
+  // wrapped and nothing was written; the caller runs the commit again.
   // Write-behind (VolumeConfig::write_behind, issue #43): start the kernel's
   // write-back of `range` without waiting for it.  Called with no lock held.
   void start_write_behind(const WrittenRange &range);
@@ -3001,10 +3034,11 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // advance that exposes exactly the chunks this document needs, then the
   // optional EARLY advance that keeps a Q/2 runway.  Returns the pass the
   // reservation belongs to, or nullopt when the mandatory advance was
-  // deferred by a live borrow (the caller drops the fill).
+  // deferred by a live borrow (the caller drops the fill).  `early_wrap`:
+  // wrap although the document would fit, and never force a borrow.
   std::optional<uint64_t> retention_prepare(
       Stripe *stripe, size_t doc_size, bool has_write_lock,
-      const MmapDirectory::WriteLockToken &write_token);
+      const MmapDirectory::WriteLockToken &write_token, bool early_wrap);
   // One gated frontier move from index `from` to `to` in pass `pass`:
   // intent -> gate over chunks [from, to) -> G store -> intent clear.
   // `episode` = the mandatory advance (deferral clock, deadline, ceiling

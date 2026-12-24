@@ -243,28 +243,65 @@ void copy_document_bytes(std::span<const std::byte> src,
 
 namespace {
 
+// How much of a fill write to do: `length`, unless a test asked for a failure
+// (a negative errno) or a short write.
+int64_t fill_write_length([[maybe_unused]] uint64_t offset, size_t length) {
+#ifdef CYCLONE_TEST_SEAMS
+  if (const auto* hook =
+          Volume::s_fill_write_hook_for_test.load(std::memory_order_acquire)) {
+    return (*hook)(offset, length);
+  }
+#endif
+  return static_cast<int64_t>(length);
+}
+
+// The disk, or the user's quota on it, has no block left for the write.
+bool is_disk_full(int error) {
+#ifdef EDQUOT
+  if (error == EDQUOT) {
+    return true;
+  }
+#endif
+  return error == ENOSPC;
+}
+
 #ifndef _WIN32
+// The most one write call is given: Linux stops just below 2 GiB, and macOS
+// refuses a larger request instead of shortening it.
+constexpr size_t kMaxWriteBytes = size_t{1} << 30;
+
+// One pwrite of a fill.
+ssize_t fill_pwrite(int fd, std::span<const std::byte> bytes, uint64_t offset) {
+  bytes = bytes.first(std::min(bytes.size(), kMaxWriteBytes));
+  const int64_t length = fill_write_length(offset, bytes.size());
+  if (length < 0) {
+    errno = static_cast<int>(-length);
+    return -1;
+  }
+  return pwrite(fd, bytes.data(), static_cast<size_t>(length),
+                static_cast<off_t>(offset));
+}
+
 // Write `parts` back to back at `offset`: the fill of one document written as
 // its head and its content from the caller's buffer, never joined into one
-// contiguous copy first.  Retries short writes and EINTR; false on any other
-// error.
-bool pwrite_parts(int fd, std::span<const std::span<const std::byte>> parts,
-                  uint64_t offset) {
+// contiguous copy first.  Retries short writes and EINTR; returns 0, or the
+// errno of any other error.
+int pwrite_parts(int fd, std::span<const std::span<const std::byte>> parts,
+                 uint64_t offset) {
   for (auto part : parts) {
     while (!part.empty()) {
-      const ssize_t n =
-          pwrite(fd, part.data(), part.size(), static_cast<off_t>(offset));
+      const ssize_t n = fill_pwrite(fd, part, offset);
       if (n < 0 && errno == EINTR) {
         continue;
       }
       if (n <= 0) {
-        return false;
+        return n < 0 ? errno : EIO;
       }
       part = part.subspan(static_cast<size_t>(n));
       offset += static_cast<uint64_t>(n);
     }
   }
-  return true;
+  return 0;
 }
 
 // The same, as ONE pwritev: the write of a document with a tail fill (see
@@ -275,23 +312,31 @@ bool pwrite_parts(int fd, std::span<const std::span<const std::byte>> parts,
 // cover only the start of its first page, and a filesystem that must read a
 // partially written, uncached block first (ext4, XFS) would read it
 // synchronously inside the write -- the read the fill exists to avoid.
-bool pwritev_parts(int fd, std::span<const std::span<const std::byte>> parts,
-                   uint64_t offset) {
+int pwritev_parts(int fd, std::span<const std::span<const std::byte>> parts,
+                  uint64_t offset) {
   constexpr size_t kMaxParts = 4;
   std::array<iovec, kMaxParts> iov{};
   size_t count = 0;
+  size_t total = 0;
   for (auto part : parts) {
     if (part.empty()) {
       continue;
     }
     if (count == kMaxParts) {
-      return false;  // a caller bug: every fill has at most three parts
+      return EINVAL;  // a caller bug: every fill has at most three parts
     }
+    total += part.size();
     // iovec takes a non-const pointer; pwritev only reads through it.
     iov[count].iov_base =
         const_cast<void*>(static_cast<const void*>(part.data()));
     iov[count].iov_len = part.size();
     ++count;
+  }
+  if (total > kMaxWriteBytes) {
+    return pwrite_parts(fd, parts, offset);  // cannot be one call anyway
+  }
+  if (const int64_t length = fill_write_length(offset, total); length < 0) {
+    return static_cast<int>(-length);
   }
   size_t first = 0;
   while (first < count) {
@@ -301,7 +346,7 @@ bool pwritev_parts(int fd, std::span<const std::span<const std::byte>> parts,
       continue;
     }
     if (n <= 0) {
-      return false;
+      return n < 0 ? errno : EIO;
     }
     // Short write: skip the iovecs it completed and trim the one it ended in.
     auto done = static_cast<size_t>(n);
@@ -315,7 +360,7 @@ bool pwritev_parts(int fd, std::span<const std::span<const std::byte>> parts,
       iov[first].iov_len -= done;
     }
   }
-  return true;
+  return 0;
 }
 
 // Zeros for the tail fill (Volume::kTailFillPage): it runs from a document's
@@ -5723,7 +5768,7 @@ uint64_t Volume::ns_until_forced_wrap(const Stripe* stripe,
 }
 
 std::expected<Volume::WriteSlot, CacheError> Volume::allocate_write_slot(
-    Stripe* stripe, size_t doc_size) {
+    Stripe* stripe, size_t doc_size, const WriteSlot* wrap_from) {
   // v6: round the reservation up to 8 bytes so every document starts on an
   // 8-byte boundary.  The in-place header RMW sites store hit_count /
   // next_alternate_offset / last_access through std::atomic_ref on the shared
@@ -5750,7 +5795,16 @@ std::expected<Volume::WriteSlot, CacheError> Volume::allocate_write_slot(
   // only after the fill completes.
   bool has_write_lock = false;
   MmapDirectory::WriteLockToken write_token;
-  if (stripe->use_mmap_directory && stripe->mmap_directory) {
+  if (wrap_from != nullptr) {
+    // The caller's reservation, with its lock (if any) still held, so the
+    // cursor is the one adopted for it.
+    write_token = wrap_from->write_token;
+    has_write_lock = wrap_from->holds_write_lock;
+    if (has_write_lock &&
+        !stripe->mmap_directory->revalidate_write_lock(write_token)) {
+      return make_unexpected(CacheError::Busy);  // the caller counts it
+    }
+  } else if (stripe->use_mmap_directory && stripe->mmap_directory) {
     write_token = stripe->mmap_directory->acquire_write_lock();
     if (!write_token.acquired) {
       // The capped wait gave up behind live holders that kept changing
@@ -5831,10 +5885,14 @@ std::expected<Volume::WriteSlot, CacheError> Volume::allocate_write_slot(
 
   uint64_t data_area_start = stripe->data_offset;
   uint64_t data_area_end = stripe->offset + stripe->size;
+  // A failed early wrap leaves the lock to the caller's reservation.
+  const bool release_on_failure = has_write_lock && wrap_from == nullptr;
 
   // Reject documents that can never fit in the data area
   if (doc_size > data_area_end - data_area_start) {
-    if (has_write_lock) stripe->mmap_directory->release_write_lock(write_token);
+    if (release_on_failure) {
+      stripe->mmap_directory->release_write_lock(write_token);
+    }
     return make_unexpected(CacheError::NoSpace);
   }
 
@@ -5845,14 +5903,15 @@ std::expected<Volume::WriteSlot, CacheError> Volume::allocate_write_slot(
   std::optional<uint64_t> retained_pass;
   if (stripe->retain) {
     retained_pass =
-        retention_prepare(stripe, doc_size, has_write_lock, write_token);
+        retention_prepare(stripe, doc_size, has_write_lock, write_token,
+                          /*early_wrap=*/wrap_from != nullptr);
     if (!retained_pass) {
-      if (has_write_lock) {
+      if (release_on_failure) {
         stripe->mmap_directory->release_write_lock(write_token);
       }
       return make_unexpected(CacheError::NoSpace);
     }
-  } else if (doc_size > available) {
+  } else if (wrap_from != nullptr || doc_size > available) {
     // Need to wrap around.  Wrap-intent flag + lease gate.
     //
     // The intent flag is stored (seq_cst) BEFORE the gate loads (lease
@@ -5885,11 +5944,13 @@ std::expected<Volume::WriteSlot, CacheError> Volume::allocate_write_slot(
     writer_seam(WriterSeam::kAfterIntentSet);
     // Flush mode: the wrap exposes the whole previous pass at once, so it is
     // gated over every chunk (N = 1: the one slot every borrow counts in).
-    if (!lease_gate(stripe, 0, stripe->chunks, /*episode=*/true)) {
+    // An early wrap is optional, so it only ever defers: no episode, no force.
+    if (!lease_gate(stripe, 0, stripe->chunks,
+                    /*episode=*/wrap_from == nullptr)) {
       set_wrap_intent(stripe, false);
       _wraps_deferred_by_lease.fetch_add(1, std::memory_order_relaxed);
       _writes_dropped_by_lease.fetch_add(1, std::memory_order_relaxed);
-      if (has_write_lock) {
+      if (release_on_failure) {
         stripe->mmap_directory->release_write_lock(write_token);
       }
       return make_unexpected(CacheError::NoSpace);
@@ -6056,6 +6117,36 @@ std::expected<Volume::WriteSlot, CacheError> Volume::allocate_write_slot(
   return slot;
 }
 
+bool Volume::wrap_on_full_disk(Stripe* stripe, const WriteSlot& slot,
+                               size_t doc_size, int fill_error) {
+  if (!is_disk_full(fill_error) || !slot.deferred_publish) {
+    return false;
+  }
+  // How long the disk has been full here.  A write that starts where the last
+  // refused one would have ended means some process got past that point in
+  // the meantime: the disk had room, and this is a new shortage.
+  const uint64_t now = steady_now_ns();
+  if (stripe->disk_full_since_ns == 0 ||
+      slot.write_offset >= stripe->disk_full_end) {
+    stripe->disk_full_since_ns = now;
+  }
+  stripe->disk_full_end = slot.new_write_pos;
+  // Enough must lie behind the cursor to be worth going around in.  This is
+  // also the limit on how often it happens: the next early wrap comes only
+  // after that much has been written again.  And where rewriting a block
+  // needs a new one (a copy-on-write filesystem), the first write after the
+  // wrap fails too and the stripe stays at its start, with no more wraps.
+  const uint64_t area = stripe->offset + stripe->size - stripe->data_offset;
+  const uint64_t worthwhile =
+      std::max<uint64_t>(stripe->retain ? 2 * stripe->chunk_size : area / 32,
+                         4 * uint64_t{doc_size});
+  if (slot.write_offset - stripe->data_offset < worthwhile ||
+      now - stripe->disk_full_since_ns < kDiskFullGraceNs) {
+    return false;
+  }
+  return allocate_write_slot(stripe, doc_size, &slot).has_value();
+}
+
 std::expected<void, CacheError> Volume::commit_write_slot(Stripe* stripe,
                                                           const WriteSlot& slot,
                                                           bool fill_ok) {
@@ -6069,6 +6160,9 @@ std::expected<void, CacheError> Volume::commit_write_slot(Stripe* stripe,
   // simply left un-advanced and reused by the next writer, which holds
   // stripe->mutex and (multi-process) re-syncs its local cursor from the
   // unchanged shared cursor.
+  if (fill_ok && slot.new_write_pos > stripe->disk_full_end) {
+    stripe->disk_full_since_ns = 0;  // the disk has room again
+  }
   if (!slot.deferred_publish) {
     // Pre-F6 demonstrator path already advanced + released at reservation.
     return {};
@@ -6373,14 +6467,19 @@ std::expected<void, CacheError> Volume::commit_write(
     return make_unexpected(CacheError::Closed);
   }
   WrittenRange written;
-  auto result = commit_write_impl(stripe, key, header, content, &written);
+  bool restart = false;
+  auto result =
+      commit_write_impl(stripe, key, header, content, &written, &restart);
+  if (restart) {  // at most once: the second attempt cannot ask again
+    result = commit_write_impl(stripe, key, header, content, &written, nullptr);
+  }
   start_write_behind(written);  // stripe mutex released by now
   return result;
 }
 
 std::expected<void, CacheError> Volume::commit_write_impl(
     Stripe* stripe, const CacheKey& key, std::span<const std::byte> header,
-    std::span<const std::byte> content, WrittenRange* written) {
+    std::span<const std::byte> content, WrittenRange* written, bool* restart) {
   if (stripe == nullptr) {
     return make_unexpected(CacheError::NotInitialized);
   }
@@ -6463,8 +6562,13 @@ std::expected<void, CacheError> Volume::commit_write_impl(
 #ifdef _WIN32
   auto map_result = _mapped_file->map_region(write_offset, doc_size + tail_fill,
                                              MappedFile::MapMode::ReadWrite);
-  bool fill_ok = map_result.has_value();
-  if (fill_ok) {
+  int fill_error = EIO;
+  bool flushed = true;
+  if (map_result) {
+    fill_error = static_cast<int>(
+        std::max<int64_t>(-fill_write_length(write_offset, doc_size), 0));
+  }
+  if (fill_error == 0) {
     std::memcpy(map_result->data(), doc_head.data(), doc_head.size());
     if (!tail.empty()) {
       std::memcpy(map_result->data() + doc_head.size(), tail.data(),
@@ -6472,23 +6576,37 @@ std::expected<void, CacheError> Volume::commit_write_impl(
     }
     std::memset(map_result->data() + doc_size, 0, tail_fill);
     if (_config.sync_on_write) {
-      _mapped_file->sync(*map_result, MappedFile::SyncMode::Sync);
+      flushed = !_mapped_file->sync(*map_result, MappedFile::SyncMode::Sync);
     }
+  }
+  if (map_result) {
     _mapped_file->unmap_region(*map_result);
   }
 #else
-  bool fill_ok = false;
+  int fill_error = 0;
   if (slot.fill_end != 0) {
     const std::array<std::span<const std::byte>, 3> fill_parts{
         std::span<const std::byte>(doc_head), tail,
         std::span<const std::byte>(kZeroPage.data(), tail_fill)};
-    fill_ok = pwritev_parts(_fd, fill_parts, write_offset);
+    fill_error = pwritev_parts(_fd, fill_parts, write_offset);
   } else {
     const std::array<std::span<const std::byte>, 2> fill_parts{
         std::span<const std::byte>(doc_head), tail};
-    fill_ok = pwrite_parts(_fd, fill_parts, write_offset);
+    fill_error = pwrite_parts(_fd, fill_parts, write_offset);
   }
 #endif
+  const bool fill_ok = fill_error == 0;
+  // The disk is full: go on in the blocks this stripe already has.  The wrap
+  // runs under the locks this write holds; the slot then goes back unfilled
+  // and the write starts over, once, at the beginning of the ring.
+  if (restart != nullptr &&
+      wrap_on_full_disk(stripe, slot, doc_size, fill_error)) {
+    [[maybe_unused]] const auto released =
+        commit_write_slot(stripe, slot, /*fill_ok=*/false);
+    slot_releaser.disarm();
+    *restart = true;
+    return make_unexpected(CacheError::Busy);  // the caller retries
+  }
   // The range for the write-behind (VolumeConfig::write_behind), started by
   // commit_write once the stripe mutex is released.  Large documents only;
   // the document's own bytes (start_write_behind drops its last, shared
@@ -6941,7 +7059,7 @@ bool Volume::advance_frontier(Stripe* stripe, uint64_t pass, uint64_t from,
 
 std::optional<uint64_t> Volume::retention_prepare(
     Stripe* stripe, size_t doc_size, bool has_write_lock,
-    const MmapDirectory::WriteLockToken& write_token) {
+    const MmapDirectory::WriteLockToken& write_token, bool early_wrap) {
   const uint64_t n = stripe->chunks;
   const uint64_t data_area_start = stripe->data_offset;
   const uint64_t data_area_end = stripe->offset + stripe->size;
@@ -6952,7 +7070,17 @@ std::optional<uint64_t> Volume::retention_prepare(
   uint64_t pass = gen / (n + 1);
   uint64_t f = std::min<uint64_t>(gen % (n + 1), n);
 
-  if (doc_size > data_area_end - stripe->write_pos) {
+  // An early wrap that could not place its document would give up the rest
+  // of the previous pass for nothing, so look at the borrows first.  Only a
+  // look: the gate that protects them is the advance below, as always.
+  if (early_wrap && !lease_gate(stripe, 0,
+                                static_cast<uint32_t>(chunk_index_ceil(
+                                    stripe, data_area_start + doc_size)),
+                                /*episode=*/false)) {
+    return std::nullopt;
+  }
+
+  if (early_wrap || doc_size > data_area_end - stripe->write_pos) {
     // WRAP.  Ungated: it overwrites nothing.  It makes the tail of the
     // previous pass (chunks >= f) unreachable -- by the exposure formula
     // that tail counts as exposed from now on, so a borrow held there sees
@@ -6993,10 +7121,11 @@ std::optional<uint64_t> Volume::retention_prepare(
   };
   // MANDATORY advance (S2): exactly the chunks this document needs.  It is
   // the only step that runs the deferral episode (clock, published force
-  // deadline, ceiling force).
+  // deadline, ceiling force); after an early wrap, which is optional, not
+  // even this one does.
   if (need > frontier_abs(f)) {
     const uint64_t t = chunk_index_ceil(stripe, need);
-    if (!advance_frontier(stripe, pass, f, t, /*episode=*/true)) {
+    if (!advance_frontier(stripe, pass, f, t, /*episode=*/!early_wrap)) {
       _advances_deferred_by_lease.fetch_add(1, std::memory_order_relaxed);
       _writes_dropped_by_lease.fetch_add(1, std::memory_order_relaxed);
       return std::nullopt;
@@ -8056,27 +8185,46 @@ std::expected<void, CacheError> Volume::commit_alternate_write_once(
 #ifdef _WIN32
   auto map_result = _mapped_file->map_region(
       write_offset, fill.size() + tail_fill, MappedFile::MapMode::ReadWrite);
-  bool fill_ok = map_result.has_value();
-  if (fill_ok) {
+  int fill_error = EIO;
+  bool flushed = true;
+  if (map_result) {
+    fill_error = static_cast<int>(
+        std::max<int64_t>(-fill_write_length(write_offset, fill.size()), 0));
+  }
+  if (fill_error == 0) {
     std::memcpy(map_result->data(), fill.data(), fill.size());
     std::memset(map_result->data() + fill.size(), 0, tail_fill);
     if (_config.sync_on_write) {
-      _mapped_file->sync(*map_result, MappedFile::SyncMode::Sync);
+      flushed = !_mapped_file->sync(*map_result, MappedFile::SyncMode::Sync);
     }
+  }
+  if (map_result) {
     _mapped_file->unmap_region(*map_result);
   }
 #else
-  bool fill_ok = false;
+  int fill_error = 0;
   if (slot.fill_end != 0) {
     const std::array<std::span<const std::byte>, 2> fill_parts{
         std::span<const std::byte>(fill),
         std::span<const std::byte>(kZeroPage.data(), tail_fill)};
-    fill_ok = pwritev_parts(_fd, fill_parts, write_offset);
+    fill_error = pwritev_parts(_fd, fill_parts, write_offset);
   } else {
-    ssize_t written = pwrite(_fd, fill.data(), fill.size(), write_offset);
-    fill_ok = !(written < 0 || static_cast<size_t>(written) != fill.size());
+    const std::array<std::span<const std::byte>, 1> fill_parts{
+        std::span<const std::byte>(fill)};
+    fill_error = pwrite_parts(_fd, fill_parts, write_offset);
   }
 #endif
+  const bool fill_ok = fill_error == 0;
+  // The disk is full, as in commit_write_impl.  Starting over also resolves
+  // the chain again, which the wrap made retained (or, in flush mode, gone).
+  if (allow_restart &&
+      wrap_on_full_disk(stripe, slot, fill.size(), fill_error)) {
+    [[maybe_unused]] const auto released =
+        commit_write_slot(stripe, slot, /*fill_ok=*/false);
+    slot_releaser.disarm();
+    *restart = true;
+    return make_unexpected(CacheError::Busy);  // the caller retries
+  }
   // The range for the write-behind, as in commit_write: the whole slot
   // (carried nodes and head, not the tail fill) when the head is a large
   // document.
