@@ -505,6 +505,7 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   `CacheConfig::hit_flush_interval` below 100 ms flushed late (a 50 ms
   interval flushed after at least 100 ms). It now sleeps
   `min(100 ms, remaining)`.
+- A damaged time value in a cache file is now limited to a valid range.
 
 ### Removed
 

@@ -3,18 +3,23 @@
 
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
+#include <optional>
 #include <span>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
 
+#include "core/document.hpp"
+#include "cyclone/alternate.hpp"
 #include "cyclone/cache.hpp"
 #include "cyclone/config.hpp"
 #include "cyclone/error.hpp"
@@ -22,7 +27,6 @@
 // fingerprint_cache_path -- declared unconditionally in volume.hpp, so this
 // include must be unconditional too (MSVC skips a _WIN32-guarded include and
 // then cannot resolve the helper the size-change tests call).
-#include "core/document.hpp"
 #include "core/volume.hpp"
 
 #ifndef _WIN32
@@ -639,6 +643,100 @@ TEST_CASE("A document damaged on disk is not served after a reopen",
     cache->stop();
   }
 
+  cleanup_temp_file(cache_path);
+}
+
+TEST_CASE("A damaged last-access time is limited to a valid range",
+          "[multiprocess][alternate]") {
+  // The field lies outside the document checksum, so a damaged value reaches
+  // the callers of the alternate enumeration.
+  using std::chrono::milliseconds;
+  using std::chrono::system_clock;
+  const int64_t latest =
+      std::chrono::duration_cast<milliseconds>(system_clock::duration::max())
+          .count();
+  struct Case {
+    int64_t stored;
+    int64_t reported;
+  };
+  const auto c = GENERATE_COPY(
+      Case{1700000000000, 1700000000000}, Case{latest, latest},
+      Case{latest + 1, latest},
+      Case{std::numeric_limits<int64_t>::max(), latest}, Case{0, 0},
+      Case{-1, 0}, Case{std::numeric_limits<int64_t>::min(), 0});
+  CAPTURE(c.stored);
+
+  constexpr size_t kVolumeSize = static_cast<size_t>(10) * 1024 * 1024;
+  const std::string cache_path = get_temp_path("last_access_test");
+  const CacheKey key("last_access_key");
+  const std::vector<std::byte> data(100, std::byte{0x42});
+
+  auto open_cache = [&] {
+    CacheConfig config;
+    config.enable_hit_tracking = false;  // it updates the field
+    config.set_multi_process(0, 1);
+    config.set_ram_cache_size(0);
+    auto cache = Cache::create(config);
+    REQUIRE(cache.has_value());
+    REQUIRE((*cache)->add_volume(cache_path, kVolumeSize).has_value());
+    REQUIRE((*cache)->start().has_value());
+    return std::move(*cache);
+  };
+
+  uint64_t document = 0;
+  std::string volume_file;
+  {
+    auto cache = open_cache();
+    auto handle = cache->write_sync(key, data.size());
+    REQUIRE(handle.has_value());
+    REQUIRE(handle->write_sync(data).has_value());
+    REQUIRE(handle->close_sync().has_value());
+    auto alternates = cache->list_alternates_sync(key);
+    REQUIRE(alternates.has_value());
+    REQUIRE(alternates->size() == 1);
+    document = (*alternates)[0].disk_offset;
+    volume_file = cache->volume_files().at(0).file_path;
+    cache->stop();
+  }
+  {
+    std::fstream file(volume_file,
+                      std::ios::in | std::ios::out | std::ios::binary);
+    REQUIRE(file.is_open());
+    const uint64_t offset = document + Document::kLastAccessOffset;
+    file.seekp(static_cast<std::streamoff>(offset));
+    file.write(reinterpret_cast<const char *>(&c.stored), sizeof(c.stored));
+    file.close();
+    REQUIRE_FALSE(file.fail());
+  }
+
+  // Records what the selector is given: the other path that reports the time.
+  struct RecordingSelector : StorageAlternateSelector {
+    [[nodiscard]] std::optional<size_t> select(
+        std::span<const AlternateInfo> alternates,
+        const AlternateSelectionContext & /*ctx*/) const override {
+      seen = alternates[0].last_access;
+      return 0;
+    }
+    mutable system_clock::time_point seen;
+  };
+
+  const system_clock::time_point expected{milliseconds(c.reported)};
+  {
+    auto cache = open_cache();
+    auto alternates = cache->list_alternates_sync(key);
+    REQUIRE(alternates.has_value());
+    REQUIRE(alternates->size() == 1);
+    CHECK((*alternates)[0].last_access == expected);
+    {
+      const RecordingSelector selector;
+      auto read = cache->read_alternate_sync(key, selector, {});
+      REQUIRE(read.has_value());
+      CHECK(selector.seen == expected);
+      REQUIRE(read->content().size() == data.size());
+      CHECK(read->content()[0] == data[0]);
+    }  // Handles must be destroyed before cache->stop()
+    cache->stop();
+  }
   cleanup_temp_file(cache_path);
 }
 
