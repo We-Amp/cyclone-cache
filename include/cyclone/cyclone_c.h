@@ -30,15 +30,19 @@ extern "C" {
  */
 typedef uint8_t CycloneError;
 enum {
-  CYCLONE_OK = 0,    /* Success */
-  CYCLONE_NOT_FOUND, /* Entry not found (also used by exists() for "does not
-                        exist") */
-  CYCLONE_EXISTS,    /* Entry already exists */
-  CYCLONE_NO_SPACE, /* No space available (disk full or in-flight limit reached)
-                     */
-  CYCLONE_IO_ERROR, /* I/O operation failed */
-  CYCLONE_CORRUPTED,        /* Data corruption detected */
-  CYCLONE_INVALID_KEY,      /* Invalid cache key */
+  CYCLONE_OK = 0,      /* Success */
+  CYCLONE_NOT_FOUND,   /* Entry not found (also used by exists() for "does not
+                          exist") */
+  CYCLONE_EXISTS,      /* Entry already exists */
+  CYCLONE_NO_SPACE,    /* No room for the write.  Either for the moment: open
+                          read handles protect the bytes it would replace (try
+                          again later), or the limit on fetches in flight is
+                          reached.  Or for good: the object does not fit in one
+                          stripe of the cache, or is over 4 GiB.  A full disk is
+                          CYCLONE_IO_ERROR. */
+  CYCLONE_IO_ERROR,    /* I/O operation failed; also a full disk or quota */
+  CYCLONE_CORRUPTED,   /* Data corruption detected */
+  CYCLONE_INVALID_KEY, /* Invalid cache key */
   CYCLONE_INVALID_ARGUMENT, /* Invalid function argument (NULL pointer,
                                zero-length key, etc.) */
   CYCLONE_NOT_INITIALIZED,  /* Cache not started or shutting down */
