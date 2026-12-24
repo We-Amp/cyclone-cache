@@ -1073,3 +1073,21 @@ TEST_CASE("HitTracker stop() on an idle tracker does not wait max_idle_wait",
        << " ms");
   REQUIRE(elapsed < std::chrono::seconds(2));
 }
+
+TEST_CASE("HitTracker: the longest flush interval still batches hits",
+          "[hit_tracker]") {
+  HitTrackerConfig config;
+  config.flush_interval = std::chrono::milliseconds::max();
+  config.max_idle_wait = std::chrono::milliseconds::max();
+  std::atomic<int> flushed{0};
+  HitTracker tracker(config);
+  tracker.start([&](const CacheKey &, AlternateId, uint32_t, int64_t) {
+    flushed.fetch_add(1);
+    return true;
+  });
+  tracker.record_hit(CacheKey("k"));
+  std::this_thread::sleep_for(std::chrono::milliseconds(300));
+  CHECK(flushed.load() == 0);
+  tracker.stop();
+  CHECK(flushed.load() == 1);
+}

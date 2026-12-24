@@ -8,6 +8,7 @@
 #include <mutex>
 
 #include "fork_gate.hpp"
+#include "thread_start.hpp"
 
 #ifndef _WIN32
 #include <unistd.h>  // getpid(): see wake_flush_thread
@@ -35,7 +36,14 @@ void HitTracker::start(HitFlushCallback callback) {
     _thread_pid = static_cast<long>(::getpid());
 #endif
     _has_flush_thread.store(true, std::memory_order_release);
-    _flush_thread = std::thread(&HitTracker::flush_thread_func, this);
+    try {
+      _flush_thread = start_library_thread([this] { flush_thread_func(); });
+    } catch (...) {
+      // Not started: a later start() must be able to try again.
+      _has_flush_thread.store(false, std::memory_order_release);
+      _running.store(false);
+      throw;
+    }
   }
 }
 
@@ -340,8 +348,9 @@ uint64_t HitTracker::total_pending_hits() const {
 
 void HitTracker::flush_thread_func() {
   // Never past max_idle_wait, and never a zero wait (a busy loop).
-  const auto idle_wait =
-      std::max(_config.max_idle_wait, std::chrono::milliseconds(1));
+  const auto idle_wait = bounded_interval(
+      std::max(_config.max_idle_wait, std::chrono::milliseconds(1)));
+  const auto flush_interval = bounded_interval(_config.flush_interval);
   while (_running.load()) {
     {
       // Waits only; no other lock is taken while _wake_mutex is held, so
@@ -365,7 +374,7 @@ void HitTracker::flush_thread_func() {
       if (_running.load() && !_flush_soon.load(std::memory_order_seq_cst) &&
           _pending_entries.load(std::memory_order_relaxed) > 0) {
         const auto sleep_end =
-            std::chrono::steady_clock::now() + _config.flush_interval;
+            std::chrono::steady_clock::now() + flush_interval;
         _wake_cv.wait_until(lock, sleep_end, [this] {
           return !_running.load() ||
                  _flush_soon.load(std::memory_order_seq_cst);

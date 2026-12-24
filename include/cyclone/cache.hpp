@@ -375,8 +375,8 @@ class Cache {
 
   Cache(const Cache &) = delete;
   Cache &operator=(const Cache &) = delete;
-  Cache(Cache &&) = default;
-  Cache &operator=(Cache &&) = default;
+  // Not movable either: the background threads and the optimization engine
+  // hold its address.  Move the unique_ptr create() returns.
 
   static std::expected<std::unique_ptr<Cache>, CacheError> create(
       const CacheConfig &config);
@@ -388,6 +388,10 @@ class Cache {
   // start() opens the volumes and starts the background threads (hit-count
   // flush, periodic directory sync, the optimization engine when enabled);
   // stop() joins them and closes the volumes.  The destructor calls stop().
+  // When start() fails, whatever it had started is stopped again, and it can
+  // be called once more; InternalError is a thread that could not be started
+  // or memory that ran out.  The threads block the signals sent to the
+  // process (POSIX), so the application's handlers never run on them.
   //
   // FORK CONTRACT (POSIX; Windows has no fork).  A process may fork() while
   // a Cache is running, which is what a forking server does: the parent
@@ -407,7 +411,8 @@ class Cache {
   //   - In the child, the inherited Cache reads and writes as before
   //     (read_sync, write_sync, exists, remove, stats, ...).  In
   //     multi-process mode the child shares the parent's process_index and
-  //     the same volume file.
+  //     the same volume file, and parent and children use the cache
+  //     together.
   //   - The child has NO background threads, and none are started for it:
   //     pending hit counts are written when a per-key or total threshold is
   //     reached (CacheConfig::hit_flush_threshold) instead of on a timer,
@@ -421,6 +426,13 @@ class Cache {
   //     background threads of its own creates a new Cache.
   //
   // What stays the application's responsibility:
+  //   - Multi-process mode, when more than one of the processes goes on using
+  //     the cache.  set_multi_process(0, 1) is enough.  Without it each
+  //     process has its own copy of the directory and of the write position
+  //     from the fork on: they do not see each other's entries and write
+  //     over each other's documents.  Opening, forking and leaving the cache
+  //     to one process (a parent that exits, as a daemon's does) is fine in
+  //     either mode.
   //   - Its own threads.  If another application thread is inside a Cache
   //     call at the instant of the fork, the child may inherit a lock that
   //     thread held, as with any library.  Fork from a process whose other
@@ -438,6 +450,10 @@ class Cache {
   //     posix_spawn(), which runs no fork handlers.  A plain fork() in
   //     transform() works too, and waits for the background passes like any
   //     other fork.
+  //     Either way the helper starts with the library thread's signal
+  //     mask, which blocks nearly everything.  Reset it, with
+  //     POSIX_SPAWN_SETSIGMASK or sigprocmask(), or the helper will not
+  //     react to SIGTERM.
   std::expected<void, CacheError> start();
   void stop();
 
@@ -577,6 +593,10 @@ class Cache {
 
   // add_volume() body without locking; callers hold _impl->mutex exclusively.
   std::expected<void, CacheError> add_volume_locked(const VolumeConfig &config);
+
+  // start() body; the caller holds the gate exclusively and undoes whatever
+  // was started when this fails or throws.
+  std::expected<void, CacheError> start_locked();
 
   struct Impl;
   std::unique_ptr<Impl> _impl;

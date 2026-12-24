@@ -22,8 +22,11 @@
 #include <cstring>
 #include <new>
 #include <string>
+#include <vector>
 
 #include "cyclone/cyclone_c.h"
+#include "cyclone/key.hpp"
+#include "ram_cache/ram_cache.hpp"
 #include "support/temp_cache.hpp"
 
 #if defined(__has_feature)
@@ -252,4 +255,22 @@ TEST_CASE("C API: allocation failure in the miss done callback is contained",
   // Nothing is left pending, so drain returns at once.
   CHECK(cyclone_cache_drain_pending(cache, 0) == CYCLONE_OK);
   cyclone_cache_destroy(cache);
+}
+
+TEST_CASE("RAM cache: an LRU overwrite that runs out of memory changes nothing",
+          "[ram_cache][alloc_failure]") {
+  SKIP_WITHOUT_ALLOCATION_FAILURE();
+  const cyclone::CacheKey key("k");
+  constexpr auto kOriginal = cyclone::AlternateId::Original;
+  const auto cache =
+      cyclone::RamCache::create(cyclone::RamCacheType::LRU, size_t{1} << 20);
+  const std::vector<std::byte> small(1000, std::byte{1});
+  const std::vector<std::byte> large(50000, std::byte{2});
+  REQUIRE(cache->put(key, kOriginal, small));
+  const size_t before = cache->stats().bytes_used;
+  CHECK(escapes([&] { (void)cache->put(key, kOriginal, large); }));
+  CHECK(cache->stats().bytes_used == before);
+  const auto kept = cache->get(key, kOriginal);
+  REQUIRE(kept.has_value());
+  CHECK(*kept == small);
 }

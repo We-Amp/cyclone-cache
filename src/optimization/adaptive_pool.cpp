@@ -5,6 +5,8 @@
 
 #include <algorithm>
 
+#include "../core/thread_start.hpp"
+
 // Thread cancellation on glibc is a forced unwind (abi::__forced_unwind),
 // which must not be swallowed: the runtime aborts the process if it is.  The
 // catch-all guards below rethrow it.
@@ -331,7 +333,7 @@ void AdaptiveThreadPool::spawn_worker() {
   // paths (which gate on the live count) never spawn twice for it.
   _hot.live.fetch_add(1, std::memory_order_acq_rel);
   try {
-    _workers.push_back({generation, std::thread([this, generation] {
+    _workers.push_back({generation, start_library_thread([this, generation] {
                           worker_loop(generation);
                         })});
   } catch (...) {

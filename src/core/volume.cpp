@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "../io/mapped_file.hpp"
+#include "../io/mapped_fill.hpp"
 #include "../io/win_path.hpp"
 #include "../ram_cache/ram_cache.hpp"
 #include "cyclone/detail/expected_compat.hpp"
@@ -875,6 +876,38 @@ void unlock_lifetime(int fd) {
   UnlockFileEx(handle, 0, 1, 0, &ov);
 #else
   (void)ofd_lock(fd, F_OFD_SETLK, F_UNLCK, kLifetimeLockByte);
+#endif
+}
+
+// Does another open volume hold the lifetime lock?  For the warning in
+// open_locked only.  Called under the init lock, before this volume takes its
+// own.
+bool lifetime_held_by_another(int fd) {
+#ifdef _WIN32
+  // Windows has no query.  The probe every multi-process opener makes at this
+  // point does: whoever could meet it waits for the init lock.
+  switch (try_lock_lifetime_exclusive(fd)) {
+    case LockResult::Acquired:
+      unlock_lifetime(fd);
+      return false;
+    case LockResult::Conflict:
+      return GetLastError() == ERROR_LOCK_VIOLATION;
+    default:
+      return false;
+  }
+#elif defined(F_OFD_GETLK)
+  // A query takes no lock, so it cannot make another process's open fail.  A
+  // conflicting exclusive lock is a cleanup looking at the file, not an open
+  // volume.
+  struct flock fl{};
+  fl.l_type = F_WRLCK;
+  fl.l_whence = SEEK_SET;
+  fl.l_start = static_cast<off_t>(kLifetimeLockByte);
+  fl.l_len = 1;
+  return ::fcntl(fd, F_OFD_GETLK, &fl) == 0 && fl.l_type == F_RDLCK;
+#else
+  (void)fd;
+  return false;
 #endif
 }
 
@@ -3460,6 +3493,13 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
     }
   }
 
+  // Without multi-process mode every process keeps its own directory and
+  // write position, so two of them write over each other's documents.  Not
+  // refused: the old and the new process of a restart overlap like this.
+  const bool shared_unawares = !needs_reset && !created_new &&
+                               !_mp_config.enabled &&
+                               lifetime_held_by_another(_fd);
+
   // Extending and resetting a file start here and nowhere else, and only for
   // an opener that does not just attach, whatever the checks above concluded.
   if (attach &&
@@ -3649,7 +3689,27 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
   }
 #endif
 
-  return init_stripes(exclusive_open);
+  auto opened = init_stripes(exclusive_open);
+  if (opened && shared_unawares) {
+    std::fprintf(stderr,
+                 "cyclone: another process (or another cache in this one) "
+                 "already has volume %s open, and multi-process mode is off: "
+                 "they do not see each other's entries and overwrite them. "
+                 "Expected for a moment during a restart; otherwise enable "
+                 "multi-process mode or use a path per process\n",
+                 _config.path.c_str());
+  }
+#ifdef _WIN32
+  if (opened && !attach) {
+    // Writes through a mapping leave the file's modification time alone, and
+    // an open without a size takes the newest file.  Best effort.
+    FILETIME now;
+    GetSystemTimeAsFileTime(&now);
+    (void)SetFileTime(reinterpret_cast<HANDLE>(_get_osfhandle(_fd)), nullptr,
+                      nullptr, &now);
+  }
+#endif
+  return opened;
 }
 
 void Volume::wait_for_handle_calls() noexcept {
@@ -4040,8 +4100,9 @@ std::expected<void, CacheError> Volume::init_stripes(bool exclusive) {
   // death from a stall in any PID namespace.  Idempotent across reset().
   // Attached even when no slot could be claimed (no locks here, all taken,
   // or no fork handlers): the attachment still probes peers, and stats()
-  // reports the missing slot (write_lock_liveness_unregistered).  The next
-  // open() attaches, and so tries to claim, again.
+  // reports the missing slot (write_lock_liveness_unregistered).  A claim
+  // that failed for a reason that can pass is retried now and then
+  // (WriterLiveness::slot_for); the next open() tries again in any case.
   if (use_mmap_dir &&
       !_writer_liveness_attached.load(std::memory_order_relaxed)) {
     (void)_writer_liveness.attach(_fd, _config.path);
@@ -4150,6 +4211,10 @@ std::expected<void, CacheError> Volume::init_stripes(bool exclusive) {
       // peer's borrow or in-flight wrap would be torn out from under it.
       if (exclusive) {
         stripe->mmap_directory->reset_reader_state_exclusive();
+        // A writer killed while it held the write lock left it taken.
+        // Freed only if its holder is proven dead; any other holder is left
+        // to the waiters' time limit, as always.
+        (void)stripe->mmap_directory->recover_dead_write_lock();
         // The readers' positional guard reads the SHARED cursor, so a
         // persisted value the check above refused (crash-torn, misaligned,
         // out of bounds) is repaired there too, not only in write_pos.
@@ -6578,16 +6643,14 @@ std::expected<void, CacheError> Volume::commit_write_impl(
     fill_error = static_cast<int>(
         std::max<int64_t>(-fill_write_length(write_offset, doc_size), 0));
   }
-  if (fill_error == 0) {
-    std::memcpy(map_result->data(), doc_head.data(), doc_head.size());
-    if (!tail.empty()) {
-      std::memcpy(map_result->data() + doc_head.size(), tail.data(),
-                  tail.size());
-    }
-    std::memset(map_result->data() + doc_size, 0, tail_fill);
-    if (_config.sync_on_write) {
-      flushed = !_mapped_file->sync(*map_result, MappedFile::SyncMode::Sync);
-    }
+  if (fill_error == 0 && !fill_mapped({.to = map_result->data(),
+                                       .head = doc_head,
+                                       .tail = tail,
+                                       .zeros = tail_fill})) {
+    fill_error = EIO;
+  }
+  if (fill_error == 0 && _config.sync_on_write) {
+    flushed = !_mapped_file->sync(*map_result, MappedFile::SyncMode::Sync);
   }
   if (map_result) {
     _mapped_file->unmap_region(*map_result);
@@ -8206,12 +8269,14 @@ std::expected<void, CacheError> Volume::commit_alternate_write_once(
     fill_error = static_cast<int>(
         std::max<int64_t>(-fill_write_length(write_offset, fill.size()), 0));
   }
-  if (fill_error == 0) {
-    std::memcpy(map_result->data(), fill.data(), fill.size());
-    std::memset(map_result->data() + fill.size(), 0, tail_fill);
-    if (_config.sync_on_write) {
-      flushed = !_mapped_file->sync(*map_result, MappedFile::SyncMode::Sync);
-    }
+  if (fill_error == 0 && !fill_mapped({.to = map_result->data(),
+                                       .head = fill,
+                                       .tail = {},
+                                       .zeros = tail_fill})) {
+    fill_error = EIO;
+  }
+  if (fill_error == 0 && _config.sync_on_write) {
+    flushed = !_mapped_file->sync(*map_result, MappedFile::SyncMode::Sync);
   }
   if (map_result) {
     _mapped_file->unmap_region(*map_result);

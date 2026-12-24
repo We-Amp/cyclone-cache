@@ -228,6 +228,8 @@ class WriterLiveness {
   // two volume.cpp lock bytes (0x7FFF...FD/FE).
   static constexpr uint64_t kLockBase = 0x7FFFFFFE00000000ULL;
   static constexpr int kNoSlot = -1;
+  // How long a claim that failed for a reason that can pass is left alone.
+  static constexpr std::chrono::seconds kClaimRetry{30};
 
   enum class Verdict : uint8_t { kAlive, kDead, kUnknown };
 
@@ -256,8 +258,10 @@ class WriterLiveness {
   /// loads and a compare.  The first call in a forked child (which inherited
   /// its parent's claim) claims a slot of the child's own, once, under the
   /// process-wide liveness mutex (fork-safe: pthread_atfork takes it around
-  /// fork(), so a child never inherits it locked); a failed claim is
-  /// remembered and not retried in that process.
+  /// fork(), so a child never inherits it locked).  A failed claim is
+  /// remembered.  One that failed for a reason that can pass (every slot
+  /// taken, no descriptor or memory left) is tried again by the first call
+  /// after kClaimRetry; any other is not retried in that process.
   /// Forks are told apart by a pthread_atfork counter, not by PID: a child
   /// in a new PID namespace can have its parent's PID number.
   [[nodiscard]] int slot_for();
@@ -283,6 +287,9 @@ class WriterLiveness {
   static inline std::atomic<bool> s_fork_handlers_fail_for_test{false};
   /// Nonzero: only slots [0, n) are claimable, starting at slot 0.
   static inline std::atomic<unsigned> s_slots_for_test{0};
+  /// Nonzero: retry a claim that failed for a passing reason after this many
+  /// milliseconds instead of kClaimRetry.
+  static inline std::atomic<unsigned> s_claim_retry_ms_for_test{0};
 #endif
 
  private:
@@ -293,6 +300,9 @@ class WriterLiveness {
   static constexpr uint64_t kClaimed = uint64_t{1} << 40;
   static constexpr uint64_t kFailed = uint64_t{1} << 41;
   std::atomic<uint64_t> _state{0};
+  // steady_clock nanoseconds from which slot_for() retries a failed claim;
+  // 0 = never.  Written under the liveness mutex, before _state.
+  std::atomic<int64_t> _retry_at_ns{0};
   // Claim, probe and detach run under one process-wide, fork-safe mutex
   // (liveness_mutex() in mmap_directory.cpp), not a per-object one.
   int _probe_fd = -1;
@@ -975,6 +985,13 @@ class MmapDirectory {
   /// changing it returns {acquired=false, gave_up=true} and the caller
   /// reports Busy.
   [[nodiscard]] WriteLockToken acquire_write_lock(bool capped = true);
+
+  /// Frees the write lock when its holder is PROVEN dead, by the same proof
+  /// a waiter uses (write_lock_holder_proven_dead), and only then.  For an
+  /// opener that found no other process on the volume: the lock a killed
+  /// writer left is gone before the first write meets it.  Returns whether
+  /// it freed the lock.
+  bool recover_dead_write_lock();
 
   /// Non-blocking single-CAS acquire for the in-place header RMW sites.
   /// NEVER spins, waits, or usurps: on contention returns {acquired=false}
