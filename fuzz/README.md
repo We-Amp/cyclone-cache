@@ -87,9 +87,8 @@ scheduled runs hours late) and on manual dispatch, with one matrix entry per
 target (all six). Each entry:
 
 - builds the target with clang-20 under ASan + UBSan;
-- starts from the checked-in seed corpus in `fuzz/corpus/<target>/` only.
-  Nothing carries over between nights: the corpus a run grows is discarded
-  unless the run fails;
+- starts from the checked-in seed corpus in `fuzz/corpus/<target>/` plus the
+  corpus of the last green run, kept in the GitHub Actions cache;
 - fuzzes for 120 seconds (`-max_total_time=120`, `-timeout=25`,
   `-rss_limit_mb=4096`; `fuzz_c_api_async` also uses `-max_len=64`);
 - fails on a crash, a sanitizer report, a slow unit or an out-of-memory, and
