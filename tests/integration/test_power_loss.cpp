@@ -12,15 +12,18 @@
 //   - The periodic directory sync runs as an OWNED duty (counter advances
 //     with hit tracking disabled) and completes end-to-end (the counter only
 //     increments after every region flush and the fsync succeed).
+//   - Commit ordering with sync_on_write: while a commit sits in its data
+//     flush, no reader can see the new document yet, for a new key, a
+//     rewrite and an alternate.
 //   - The directory_sync_interval config contract (default, builder,
 //     0 = disabled).
 //
 // What these tests CANNOT pin:
 //   - True power-loss durability: user space cannot drop the OS page cache,
 //     so the parent reads the child's pages back regardless of any fsync.
-//   - The data-sync-before-entry-publish ordering in the commit paths: that
-//     invariant is pinned by the ordering comments in volume.cpp and code
-//     review, not by this test.
+//   - The order inside the periodic sync (data fsync before the directory
+//     msync, Volume::sync_directory()): that one is pinned by the comments
+//     there and by code review.
 
 #ifndef _WIN32  // fork()-based; not portable to Windows
 
@@ -34,10 +37,16 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <functional>
+#include <memory>
+#include <span>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
+#include "core/volume.hpp"
+#include "cyclone/alternate.hpp"
 #include "cyclone/cache.hpp"
 #include "cyclone/config.hpp"
 #include "cyclone/key.hpp"
@@ -158,7 +167,119 @@ bool wait_for_directory_syncs(Cache &cache, uint64_t target,
   _exit(0);
 }
 
+// A volume of its own (no Cache around it) that flushes every commit.
+std::unique_ptr<Volume> open_sync_volume(const std::string &path) {
+  VolumeConfig vc;
+  vc.path = path;
+  vc.size = size_t{4} * 1024 * 1024;
+  vc.sync_on_write = true;
+  vc.verify_checksum_on_read = true;
+  MultiProcessConfig mp;
+  mp.set_enabled(true).set_process_index(0).set_total_processes(1);
+  auto volume = std::make_unique<Volume>(vc, mp);
+  REQUIRE(volume->open().has_value());
+  return volume;
+}
+
+bool commit(std::expected<WriteHandle, CacheError> handle,
+            std::span<const std::byte> content) {
+  return handle.has_value() && handle->write_sync(content).has_value() &&
+         handle->close_sync().has_value();
+}
+
+// Runs `hook` on the committing thread right before every data flush.
+class FlushHook {
+ public:
+  explicit FlushHook(std::function<void()> hook) : _hook(std::move(hook)) {
+    Volume::s_fsync_hook_for_test.store(&_hook);
+  }
+  ~FlushHook() { Volume::s_fsync_hook_for_test.store(nullptr); }
+  FlushHook(const FlushHook &) = delete;
+  FlushHook &operator=(const FlushHook &) = delete;
+
+ private:
+  std::function<void()> _hook;
+};
+
 }  // namespace
+
+// An entry that survives a power loss must point at durable data, so a commit
+// may publish its directory entry only after its data flush.  The hook runs
+// right before that flush: whatever a reader can see there was published
+// without waiting for it.
+TEST_CASE("A commit publishes its document only after the data flush",
+          "[powerloss][multiprocess]") {
+  TempCacheDir tmp("commitorder");
+  auto volume = open_sync_volume(tmp.path());
+  // The reader is a second view of the file, as another process has: the
+  // alternate commit holds its stripe mutex across the flush.
+  auto reader = open_sync_volume(tmp.path());
+  const CacheKey key("commit-order-key");
+  const std::vector<std::byte> first(2048, std::byte{0x11});
+  const std::vector<std::byte> second(2048, std::byte{0x22});
+  int flushes = 0;
+
+  {
+    INFO("a new key");
+    bool visible = false;
+    {
+      FlushHook hook([&] {
+        ++flushes;
+        visible = visible || reader->read_sync(key).has_value();
+      });
+      REQUIRE(commit(volume->write_sync(key, first.size()), first));
+    }
+    REQUIRE(flushes == 1);
+    REQUIRE_FALSE(visible);
+    auto rh = reader->read_sync(key);
+    REQUIRE(rh.has_value());
+    REQUIRE(rh->content()[0] == std::byte{0x11});
+  }
+
+  {
+    INFO("a rewrite of the key");
+    flushes = 0;
+    std::byte served{0};
+    {
+      FlushHook hook([&] {
+        ++flushes;
+        if (auto rh = reader->read_sync(key); rh.has_value()) {
+          served = rh->content()[0];
+        }
+      });
+      REQUIRE(commit(volume->write_sync(key, second.size()), second));
+    }
+    REQUIRE(flushes == 1);
+    REQUIRE(served == std::byte{0x11});
+    auto rh = reader->read_sync(key);
+    REQUIRE(rh.has_value());
+    REQUIRE(rh->content()[0] == std::byte{0x22});
+  }
+
+  {
+    INFO("an alternate of the key");
+    flushes = 0;
+    std::vector<AlternateId> listed;
+    {
+      FlushHook hook([&] {
+        ++flushes;
+        if (auto alts = reader->list_alternates_sync(key); alts.has_value()) {
+          for (const AlternateInfo &info : *alts) {
+            listed.push_back(info.id);
+          }
+        }
+      });
+      REQUIRE(commit(
+          volume->write_alternate_sync(key, AlternateId::Brotli, first.size()),
+          first));
+    }
+    REQUIRE(flushes == 1);
+    REQUIRE(listed == std::vector<AlternateId>{AlternateId::Original});
+    auto alts = reader->list_alternates_sync(key);
+    REQUIRE(alts.has_value());
+    REQUIRE(alts->size() == 2);
+  }
+}
 
 TEST_CASE("Persistent directory reopens intact after a hard process kill",
           "[powerloss][multiprocess][lifecycle]") {

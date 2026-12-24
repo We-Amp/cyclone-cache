@@ -2,7 +2,7 @@
   "version": 6,
   "cmakeMinimumRequired": {
     "major": 3,
-    "minor": 20,
+    "minor": 25,
     "patch": 0
   },
   "configurePresets": [
@@ -74,7 +74,7 @@
         "ci"
       ],
       "cacheVariables": {
-        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-sanitize=vptr -g",
+        "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-sanitize=vptr -fno-sanitize-recover=undefined -g",
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined"
       }
     },
@@ -129,6 +129,9 @@
         "debug"
       ],
       "toolchainFile": "${sourceDir}/cmake/toolchains/linux-aarch64.cmake",
+      "cacheVariables": {
+        "CYCLONE_BUILD_TESTS": "OFF"
+      },
       "condition": {
         "type": "equals",
         "lhs": "${hostSystemName}",
@@ -144,6 +147,9 @@
         "release"
       ],
       "toolchainFile": "${sourceDir}/cmake/toolchains/linux-aarch64.cmake",
+      "cacheVariables": {
+        "CYCLONE_BUILD_TESTS": "OFF"
+      },
       "condition": {
         "type": "equals",
         "lhs": "${hostSystemName}",
@@ -311,6 +317,7 @@
         "strategy": "set"
       },
       "cacheVariables": {
+        "CYCLONE_BUILD_TESTS": "OFF",
         "VCPKG_TARGET_TRIPLET": "arm64-windows-static"
       },
       "condition": {
@@ -333,6 +340,7 @@
         "strategy": "set"
       },
       "cacheVariables": {
+        "CYCLONE_BUILD_TESTS": "OFF",
         "VCPKG_TARGET_TRIPLET": "arm64-windows-static",
         "CMAKE_BUILD_TYPE": "Release"
       },

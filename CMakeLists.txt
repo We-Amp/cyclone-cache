@@ -48,6 +48,10 @@ endif()
 if(CYCLONE_ENABLE_ASAN AND NOT MSVC)
   add_compile_options(-fsanitize=address -fno-omit-frame-pointer)
   add_link_options(-fsanitize=address)
+elseif(CYCLONE_ENABLE_ASAN)
+  message(WARNING
+    "CYCLONE_ENABLE_ASAN has no effect with MSVC: this build is not "
+    "instrumented")
 endif()
 
 # libFuzzer harnesses (fuzz/).  Clang-only: needs -fsanitize=fuzzer.  When on,

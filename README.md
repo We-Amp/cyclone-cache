@@ -195,7 +195,9 @@ cmake --preset macos-arm64 && cmake --build --preset macos-arm64
 Windows/vcpkg presets need `VCPKG_ROOT` and build the OpenSSL key hash from
 the vcpkg-provided OpenSSL (they set `CYCLONE_USE_BUNDLED_SHA256=OFF`); every
 other preset uses the bundled SHA-256. The `*-zig` presets disable tests,
-examples, and benchmarks.
+examples, and benchmarks; the `linux-arm64` and `windows-arm64` cross presets
+disable tests, which the build would otherwise run on the host to list them.
+Presets need CMake 3.25 or later.
 
 ### Requirements
 
@@ -218,7 +220,7 @@ examples, and benchmarks.
 | `CYCLONE_BUILD_BENCHMARKS` | ON | Build `cache_benchmark`, `performance_baseline`, `concurrent_read_bench`, `kv_bench`, `kv_churn`, `kv_churn_policy`, `crc32c_bench`, and on Apple `kv_gpu_metal` |
 | `CYCLONE_BUILD_CUDA_BENCHMARKS` | OFF | Also build `kv_gpu_cuda` (needs the CUDA toolkit; not on Windows) |
 | `CYCLONE_BUILD_FUZZERS` | OFF | Build the libFuzzer harnesses in `fuzz/` (Clang only) |
-| `CYCLONE_ENABLE_ASAN` | OFF | AddressSanitizer for a quick local check |
+| `CYCLONE_ENABLE_ASAN` | OFF | AddressSanitizer for a quick local check (GCC and Clang; no effect with MSVC, which gets a warning) |
 | `CYCLONE_USE_BUNDLED_SHA256` | ON | Hash keys with the bundled SHA-256, no crypto library linked. OFF hashes with OpenSSL's libcrypto instead (`find_package(OpenSSL REQUIRED)`). Same digest either way |
 
 ### Key hash backend

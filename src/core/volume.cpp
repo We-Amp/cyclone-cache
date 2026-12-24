@@ -1032,6 +1032,21 @@ bool stripe_geometry_fits(size_t volume_size, size_t explicit_stripe_size,
              Document::kHeaderSize;
 }
 
+// The stored time (milliseconds since the epoch) as a time_point.  The value
+// comes from the cache file and may be damaged: one that is not positive reads
+// as the epoch, and one past what system_clock can hold as the last
+// millisecond it can.  The clock's resolution differs per standard library, so
+// the limit does too.
+std::chrono::system_clock::time_point time_from_stored_ms(int64_t ms) {
+  using std::chrono::milliseconds;
+  using std::chrono::system_clock;
+  constexpr int64_t kLatestMs =
+      std::chrono::duration_cast<milliseconds>(system_clock::duration::max())
+          .count();
+  return system_clock::time_point(
+      milliseconds(std::clamp<int64_t>(ms, 0, kLatestMs)));
+}
+
 // Helper function to build AlternateInfo from a document
 // Extracts common code from chain traversal lambdas
 AlternateInfo build_alternate_info(const DocumentReader& reader,
@@ -1043,10 +1058,7 @@ AlternateInfo build_alternate_info(const DocumentReader& reader,
   info.disk_offset = disk_offset;
   info.content_length = doc.total_len;
   info.hit_count = doc.hit_count;
-  if (doc.last_access > 0) {
-    info.last_access = std::chrono::system_clock::time_point(
-        std::chrono::milliseconds(doc.last_access));
-  }
+  info.last_access = time_from_stored_ms(doc.last_access);
   auto header_span = reader.header();
   info.header.assign(header_span.begin(), header_span.end());
 

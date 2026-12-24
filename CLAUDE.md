@@ -126,12 +126,14 @@ cmake --preset macos-arm64 && cmake --build --preset macos-arm64 && ctest --pres
 Configure presets include `linux-x64`, `linux-arm64`, `macos-arm64`,
 `macos-x64`, `macos-universal`, `windows-x64`, `windows-arm64` (each with a
 `-release` variant) plus `*-zig` cross-compile presets. Windows/vcpkg presets
-need `VCPKG_ROOT`; the `*-zig` presets disable tests/examples/benchmarks.
+need `VCPKG_ROOT`; the `*-zig` presets disable tests/examples/benchmarks and
+the `linux-arm64` / `windows-arm64` cross presets disable tests. Presets need
+CMake 3.25 or later.
 
 ## Reproduce CI locally
 
 CI runs on GitHub-hosted runners only: a build-and-test matrix
-(`ubuntu-latest`, `windows-latest`, `macos-latest`) that configures with
+(`ubuntu-latest`, `ubuntu-24.04-arm`, `windows-latest`, `macos-latest`) that configures with
 `cmake -B build -DCMAKE_BUILD_TYPE=Release -DCYCLONE_USE_BUNDLED_SHA256=ON`,
 builds, and runs the tests with `ctest` (in parallel on Linux and Windows, one
 at a time on macOS), plus an OpenSSL-backend build, a public-hygiene check and
@@ -314,7 +316,10 @@ The read hot path is lock-free (the read-path scaling series). Before refactorin
    Guard: `tests/integration/test_lockfree_read_races.cpp`.
 2. **Commit ordering: data durable BEFORE directory insert**
    (the "ORDERING INVARIANT (power loss)" comment in `Volume::commit_write`).
-   Guard: `tests/integration/test_power_loss.cpp`.
+   Guard: `tests/integration/test_power_loss.cpp` ("A commit publishes its
+   document only after the data flush", with `sync_on_write`; POSIX only). The
+   same order inside the periodic `Volume::sync_directory()` (data fsync, then
+   directory msync) has no test: keep it by review.
 3. **Dekker handshake** — writer stores wrap_intent then loads
    borrow/lease; reader stamps borrow/lease then loads intent; all `seq_cst`
    (the wrap-intent Dekker proof in `Volume::allocate_write_slot`). Don't reorder or weaken the memory
@@ -520,7 +525,7 @@ not something to suppress.
 cmake -B build-asan -DCMAKE_BUILD_TYPE=Debug \
   -DCMAKE_CXX_COMPILER=clang++-20 \
   -DCYCLONE_USE_BUNDLED_SHA256=ON \
-  -DCMAKE_CXX_FLAGS_DEBUG="-fsanitize=address,undefined -fno-sanitize=vptr -g" \
+  -DCMAKE_CXX_FLAGS_DEBUG="-fsanitize=address,undefined -fno-sanitize=vptr -fno-sanitize-recover=undefined -g" \
   -DCMAKE_EXE_LINKER_FLAGS_DEBUG="-fsanitize=address,undefined"
 cmake --build build-asan -j$(nproc)
 (cd build-asan && LSAN_OPTIONS="suppressions=$PWD/../tools/lsan_suppressions.txt" ./cyclone-tests)
@@ -535,7 +540,9 @@ cmake --build build-tsan -j$(nproc)
 (cd build-tsan && TSAN_OPTIONS="suppressions=$PWD/../tools/tsan_suppressions.txt" ./cyclone-tests)
 ```
 
-`-fno-sanitize=vptr` avoids spurious UBSan vptr reports. For a quick local
+`-fno-sanitize=vptr` avoids spurious UBSan vptr reports.
+`-fno-sanitize-recover=undefined` makes a UBSan report end the process; without
+it UBSan prints the report and the run still exits 0. For a quick local
 ASan build without reproducing the exact flags above, the one-flag
 `-DCYCLONE_ENABLE_ASAN=ON` (`CMakeLists.txt`) is simpler.
 

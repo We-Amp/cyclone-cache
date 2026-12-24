@@ -173,6 +173,25 @@ void gen_c_api_seeds(const fs::path &root) {
     push_str(v, "gone");
     write_seed(dir, "write_delete_read.bin", v);
   }
+
+  // The same key in both tiers of the two-tier cache (high bit), then read,
+  // exists, delete and read again in the small tier, and read in the default
+  // one.
+  {
+    std::vector<std::byte> v;
+    auto op = [&v](int o) { v.push_back(static_cast<std::byte>(0x80 | o)); };
+    op(0);
+    push_str(v, "both");
+    push_str(v, "payload tier");
+    op(4);
+    push_str(v, "both");
+    push_str(v, "small tier");
+    for (int o : {6, 7, 8, 6, 1}) {
+      op(o);
+      push_str(v, "both");
+    }
+    write_seed(dir, "small_tier.bin", v);
+  }
 }
 
 void gen_async_seeds(const fs::path &root) {
