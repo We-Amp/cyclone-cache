@@ -640,8 +640,7 @@ bool WriterLiveness::attach(int probe_fd, const std::string &path) {
     // The fork epoch only moves in a child through the handlers: without
     // them a forked child would take this claim for its own, and its death
     // would look alive while this process lives.  Claim nothing, now or
-    // later (a failed outcome for this epoch is never retried by
-    // slot_for); probing peers still works.
+    // later (no retry time is set); probing peers still works.
     _state.store(uint64_t{epoch} | kFailed, std::memory_order_release);
     return false;
   }
@@ -671,12 +670,30 @@ void WriterLiveness::detach() {
 #endif
   _probe_fd = -1;
   _path.clear();
+  _retry_at_ns.store(0, std::memory_order_relaxed);
   _state.store(0, std::memory_order_release);
 }
 
 namespace {
 
 constexpr uint64_t kSlotMask = 0xFF;
+
+int64_t steady_ns() {
+  return std::chrono::duration_cast<std::chrono::nanoseconds>(
+             std::chrono::steady_clock::now().time_since_epoch())
+      .count();
+}
+
+std::chrono::nanoseconds claim_retry_interval() {
+#ifdef CYCLONE_TEST_SEAMS
+  const unsigned ms =
+      WriterLiveness::s_claim_retry_ms_for_test.load(std::memory_order_relaxed);
+  if (ms != 0) {
+    return std::chrono::milliseconds(ms);
+  }
+#endif
+  return WriterLiveness::kClaimRetry;
+}
 
 }  // namespace
 
@@ -692,9 +709,15 @@ int WriterLiveness::slot_of() const {
 
 int WriterLiveness::slot_for() {
   const uint32_t epoch = g_fork_epoch.load(std::memory_order_relaxed);
-  const auto known = [epoch](uint64_t state) {
-    return static_cast<uint32_t>(state) == epoch &&
-           (state & (kClaimed | kFailed)) != 0;
+  const auto known = [this, epoch](uint64_t state) {
+    if (static_cast<uint32_t>(state) != epoch) {
+      return false;
+    }
+    if ((state & kFailed) != 0) {
+      const int64_t retry_at = _retry_at_ns.load(std::memory_order_relaxed);
+      return retry_at == 0 || steady_ns() < retry_at;
+    }
+    return (state & kClaimed) != 0;
   };
   const auto slot_in = [](uint64_t state) {
     return (state & kClaimed) != 0
@@ -705,7 +728,8 @@ int WriterLiveness::slot_for() {
   if (known(state)) {
     return slot_in(state);
   }
-  // First acquisition in a forked child (or nothing is attached).
+  // First acquisition in a forked child, or a failed claim that is due for
+  // another try (or nothing is attached).
   std::lock_guard<std::mutex> lock(liveness_mutex());
   const uint64_t again = _state.load(std::memory_order_relaxed);
   if (known(again)) {
@@ -720,6 +744,9 @@ int WriterLiveness::slot_for() {
 
 bool WriterLiveness::claim_locked(uint32_t fork_epoch) {
   int claimed = kNoSlot;
+  // Whether a failure has a cause that can pass: no descriptor or memory for
+  // the open, or every slot taken.
+  bool can_pass = false;
 #ifdef CYCLONE_TEST_SEAMS
   const bool fail = s_claims_fail_for_test.load(std::memory_order_relaxed);
 #else
@@ -734,6 +761,7 @@ bool WriterLiveness::claim_locked(uint32_t fork_epoch) {
   // process, or probed by a waiter at this very moment, is skipped.
   HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(_probe_fd));
   if (!fail && handle != INVALID_HANDLE_VALUE) {
+    can_pass = true;
     for (unsigned i = 0; i < slots && claimed < 0; ++i) {
       const unsigned slot = (first + i) % slots;
       OVERLAPPED ov = slot_overlapped(slot);
@@ -742,7 +770,8 @@ bool WriterLiveness::claim_locked(uint32_t fork_epoch) {
                        1, 0, &ov) != 0) {
         claimed = static_cast<int>(slot);
       } else if (::GetLastError() != ERROR_LOCK_VIOLATION) {
-        break;  // No byte-range locks here: stay without a slot
+        can_pass = false;  // No byte-range locks here: stay without a slot
+        break;
       }
     }
   }
@@ -770,6 +799,8 @@ bool WriterLiveness::claim_locked(uint32_t fork_epoch) {
       fd =
           ::open(_path.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     } while (fd < 0 && errno == EINTR);
+    can_pass =
+        fd < 0 && (errno == EMFILE || errno == ENFILE || errno == ENOMEM);
   }
   if (fd >= 0) {
     struct stat ours{};
@@ -779,11 +810,13 @@ bool WriterLiveness::claim_locked(uint32_t fork_epoch) {
     const bool same_inode =
         ::fstat(fd, &ours) == 0 && ::fstat(_probe_fd, &volume) == 0 &&
         ours.st_dev == volume.st_dev && ours.st_ino == volume.st_ino;
+    can_pass = same_inode;
     for (unsigned i = 0; same_inode && i < slots && claimed < 0; ++i) {
       const unsigned slot = (first + i) % slots;
       const int before = slot_locked_elsewhere(fd, slot);
       if (before < 0) {
-        break;  // No OFD locks here: stay without a slot
+        can_pass = false;  // No OFD locks here: stay without a slot
+        break;
       }
       if (before != 0 || !set_slot_lock(fd, slot, F_RDLCK)) {
         continue;
@@ -812,6 +845,10 @@ bool WriterLiveness::claim_locked(uint32_t fork_epoch) {
   const uint64_t outcome =
       claimed >= 0 ? (static_cast<uint64_t>(claimed) << kSlotShift) | kClaimed
                    : kFailed;
+  _retry_at_ns.store(claimed < 0 && can_pass
+                         ? steady_ns() + claim_retry_interval().count()
+                         : 0,
+                     std::memory_order_relaxed);
   _state.store(uint64_t{fork_epoch} | outcome, std::memory_order_release);
   return claimed >= 0;
 }
@@ -1849,6 +1886,18 @@ MmapDirectory::WriteLockToken MmapDirectory::acquire_write_lock(bool capped) {
     // fine — the generation only advances).
     wait.restart();
   }
+}
+
+bool MmapDirectory::recover_dead_write_lock() {
+  std::atomic_ref<uint8_t> lock(_header->write_lock);
+  std::atomic_ref<uint16_t> gen(_header->write_lock_gen);
+  std::atomic_ref<uint32_t> owner(_header->write_lock_owner_pid);
+  const uint16_t generation = gen.load(std::memory_order_seq_cst);
+  const uint8_t value = lock.load(std::memory_order_acquire);
+  return value != 0 &&
+         write_lock_holder_proven_dead(value, generation,
+                                       owner.load(std::memory_order_relaxed)) &&
+         recover_token_lock(lock, gen, value, generation, &owner);
 }
 
 MmapDirectory::WriteLockToken MmapDirectory::try_acquire_write_lock() {

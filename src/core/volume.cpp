@@ -3948,8 +3948,9 @@ std::expected<void, CacheError> Volume::init_stripes(bool exclusive) {
   // death from a stall in any PID namespace.  Idempotent across reset().
   // Attached even when no slot could be claimed (no locks here, all taken,
   // or no fork handlers): the attachment still probes peers, and stats()
-  // reports the missing slot (write_lock_liveness_unregistered).  The next
-  // open() attaches, and so tries to claim, again.
+  // reports the missing slot (write_lock_liveness_unregistered).  A claim
+  // that failed for a reason that can pass is retried now and then
+  // (WriterLiveness::slot_for); the next open() tries again in any case.
   if (use_mmap_dir &&
       !_writer_liveness_attached.load(std::memory_order_relaxed)) {
     (void)_writer_liveness.attach(_fd, _config.path);
@@ -4057,6 +4058,10 @@ std::expected<void, CacheError> Volume::init_stripes(bool exclusive) {
       // peer's borrow or in-flight wrap would be torn out from under it.
       if (exclusive) {
         stripe->mmap_directory->reset_reader_state_exclusive();
+        // A writer killed while it held the write lock left it taken.
+        // Freed only if its holder is proven dead; any other holder is left
+        // to the waiters' time limit, as always.
+        (void)stripe->mmap_directory->recover_dead_write_lock();
         // The readers' positional guard reads the SHARED cursor, so a
         // persisted value the check above refused (crash-torn, misaligned,
         // out of bounds) is repaired there too, not only in write_pos.
