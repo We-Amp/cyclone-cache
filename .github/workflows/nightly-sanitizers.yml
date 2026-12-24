@@ -179,7 +179,7 @@ jobs:
             -DCYCLONE_BUILD_BENCHMARKS=OFF
       - name: Build ${{ matrix.target }}
         run: cmake --build build-fuzz -j"$(nproc)" --target ${{ matrix.target }}
-      # The corpus of the newest earlier run.  The checked-in seeds are added
+      # The corpus of the last green run.  The checked-in seeds are added
       # below in any case, so a missing or dropped cache entry only costs depth.
       - name: Restore the corpus of earlier nights
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
@@ -207,6 +207,10 @@ jobs:
               run_corpus
       - name: Minimize the corpus
         # Keeps the inputs that add coverage, so the saved corpus stays small.
+        # A merge skips an input that crashes and still exits 0, so the
+        # artifacts tell whether that happened (a slow-unit file is only a
+        # note).  The merge itself is not bounded by a run time.
+        timeout-minutes: 10
         env:
           TMPDIR: /dev/shm
         run: |
@@ -218,6 +222,10 @@ jobs:
               ${{ matrix.target == 'fuzz_c_api_async' && '-max_len=64' || '' }} \
               -artifact_prefix=artifacts/ \
               merged_corpus run_corpus
+          if [ -n "$(find artifacts -type f ! -name 'slow-unit-*')" ]; then
+            echo "::error::an input failed during the merge; see the artifacts"
+            exit 1
+          fi
           rm -rf run_corpus
           mv merged_corpus run_corpus
       - name: Save the corpus
