@@ -23,8 +23,8 @@
 //     successfully written value is sound (eviction and wrap loss can turn a
 //     hit into a MISS, never into a WRONG hit).  Any read hit whose bytes
 //     differ from the shadow value is a served-garbage fault -> trap.  The
-//     tiers are separate keyspaces, so this also catches an operation that
-//     ends up in the wrong one.
+//     tiers are separate keyspaces, so this also catches a write or a read
+//     that ends up in the wrong one (a delete there only causes a miss).
 //
 // The persistent caches are torn down via atexit so LSan's end-of-process leak
 // check sees no reachable-by-design allocations and stays enabled for real
@@ -127,22 +127,23 @@ CycloneCacheHandle *create_cache(const std::string &name, uint64_t size,
   cfg.small_tier_percent = small_tier_percent;
 
   CycloneCacheHandle *cache = nullptr;
-  if (cyclone_cache_create(&cfg, &cache) != CYCLONE_OK) {
-    return nullptr;
+  const CycloneError err = cyclone_cache_create(&cfg, &cache);
+  if (err != CYCLONE_OK) {
+    // Returning would make every input a no-op and the run a false pass.
+    std::fprintf(stderr, "fuzz_c_api: cannot create %s: error %d\n",
+                 path.c_str(), static_cast<int>(err));
+    std::abort();
   }
   return cache;
 }
 
-bool caches_ready() {
+void ensure_caches() {
   static const bool ready = [] {
     std::atexit(destroy_caches);
     g_plain.cache = create_cache("cache.dat", uint64_t{16} * 1024 * 1024, 0);
     // The smallest size that holds a stripe of each tier; the file is sparse.
     g_tiered.cache =
         create_cache("tiered.dat", uint64_t{260} * 1024 * 1024, 50);
-    if (g_plain.cache == nullptr || g_tiered.cache == nullptr) {
-      return false;
-    }
     if (cyclone_cache_small_tier_active(g_plain.cache) != 0 ||
         cyclone_cache_small_tier_active(g_tiered.cache) == 0) {
       // Without the tier the run would silently test less than it claims.
@@ -152,7 +153,7 @@ bool caches_ready() {
     g_tiered.small_tier = true;
     return true;
   }();
-  return ready;
+  (void)ready;
 }
 
 void write(Instance &instance, CycloneTier tier, const std::string &key,
@@ -201,9 +202,7 @@ void read(Instance &instance, CycloneTier tier, const std::string &key) {
 }  // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
-  if (!caches_ready()) {
-    return 0;  // one-time create failed -- nothing to exercise
-  }
+  ensure_caches();
 
   Reader r(data, size);
 

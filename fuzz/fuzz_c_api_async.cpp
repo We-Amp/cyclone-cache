@@ -137,8 +137,13 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size) {
   cfg.num_segments = 1;
 
   CycloneCacheHandle *cache = nullptr;
-  if (cyclone_cache_create(&cfg, &cache) != CYCLONE_OK) {
-    return 0;
+  if (const CycloneError err = cyclone_cache_create(&cfg, &cache);
+      err != CYCLONE_OK) {
+    // The configuration does not depend on the input, so this is a set-up
+    // failure; returning would make the run a false pass.
+    std::fprintf(stderr, "fuzz_c_api_async: cannot create %s: error %d\n",
+                 path.c_str(), static_cast<int>(err));
+    std::abort();
   }
 
   State state;
