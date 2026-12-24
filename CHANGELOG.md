@@ -42,6 +42,8 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   entries.** The open is now retried.
 - **A damaged write position made every entry written after it unreadable**
   until the stripe wrapped. Writers now correct it.
+- **A start could fail when another process kept removing the unused cache
+  file.** It now opens the file again at once, up to 100 times.
 - **An alternate write failed after a short or interrupted system call** that
   a plain write already survived.
 - **`Cache::start()` ended with an exception when the process could not start

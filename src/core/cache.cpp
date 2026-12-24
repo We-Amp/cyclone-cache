@@ -588,21 +588,41 @@ std::optional<SmallTierSizes> compute_small_tier_sizes(
 // open without the lifetime lock when the lock call keeps failing with an
 // error that proves nothing: a cache without it is better than no cache.
 //
+// A file that was removed during its open is not worth a pause: it is gone, and
+// the next open finds or creates another one.  Where a cleanup runs while the
+// cache is opened and closed all the time, that can happen more often in a row
+// than there are retries.  So such an open is repeated at once and does not
+// count as a retry, until `deadline` and at most `reopens_left` times, which
+// all volumes of a start share.  After that it is retried like the others.
+//
 // The wait for other openers ends at the deadline of the whole start
 // (CacheConfig::open_wait_limit), and running into it is not retried.  So other
 // processes can delay a start by at most that, plus the five pauses here for
-// each volume.
+// each volume and the time the opens themselves take.
 constexpr int kOpenRetries = 5;
 constexpr std::chrono::milliseconds kOpenRetryDelay{20};
+constexpr int kReopensPerStart = 100;
 
-std::expected<void, CacheError> open_with_retries(Volume &volume) {
-  for (int left = kOpenRetries;; --left) {
-    volume.set_unlocked_open_on_ambiguous_lock(left == 0);
+std::expected<void, CacheError> open_with_retries(
+    Volume &volume, std::chrono::steady_clock::time_point deadline,
+    int &reopens_left) {
+  int retries_left = kOpenRetries;
+  for (;;) {
+    volume.set_unlocked_open_on_ambiguous_lock(retries_left == 0);
     auto result = volume.open();
-    if (result || left == 0 ||
-        volume.last_open_retry() == Volume::OpenRetry::kNone) {
+    if (result) {
       return result;
     }
+    const Volume::OpenRetry reason = volume.last_open_retry();
+    if (reason == Volume::OpenRetry::kFileRemoved && reopens_left > 0 &&
+        std::chrono::steady_clock::now() < deadline) {
+      --reopens_left;
+      continue;
+    }
+    if (retries_left == 0 || reason == Volume::OpenRetry::kNone) {
+      return result;
+    }
+    --retries_left;
     std::this_thread::sleep_for(kOpenRetryDelay);
   }
 }
@@ -905,9 +925,10 @@ std::expected<void, CacheError> Cache::start_locked() {
       std::chrono::steady_clock::now() +
       std::min<std::chrono::milliseconds>(open_wait, kNoLimit);
 
+  int reopens_left = kReopensPerStart;
   for (auto &volume : _impl->volumes) {
     volume->set_open_wait(open_deadline, open_wait);
-    auto result = open_with_retries(*volume);
+    auto result = open_with_retries(*volume, open_deadline, reopens_left);
     if (!result) {
       return result;  // start() closes the volumes
     }

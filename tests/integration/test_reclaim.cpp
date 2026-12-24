@@ -22,6 +22,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <new>
@@ -1225,6 +1226,124 @@ TEST_CASE("start() retries when the file is removed during its open",
     CHECK(started.error() == CacheError::InvalidArgument);
     CHECK_FALSE(exists(file));
   }
+}
+
+namespace {
+
+// Calls `step` with 0, 1, 2, ... in every open, when it has the file open and
+// does not hold the init lock yet: the place where a remover gets in.
+class DuringEachOpen {
+ public:
+  explicit DuringEachOpen(std::function<void(int)> step) {
+    s_step = std::move(step);
+    s_count = 0;
+    Volume::s_before_init_lock_hook_for_test.store(&call);
+  }
+  ~DuringEachOpen() { Volume::s_before_init_lock_hook_for_test.store(nullptr); }
+  DuringEachOpen(const DuringEachOpen&) = delete;
+  DuringEachOpen& operator=(const DuringEachOpen&) = delete;
+
+ private:
+  static void call() {
+    Volume::s_before_init_lock_hook_for_test.store(&call);  // it runs once
+    s_step(s_count++);
+  }
+  static inline std::function<void(int)> s_step;
+  static inline int s_count = 0;
+};
+
+// The lowest free descriptor: higher afterwards when one was left open.
+int next_descriptor() {
+  const int fd = ::open("/dev/null", O_RDONLY | O_CLOEXEC);
+  ::close(fd);
+  return fd;
+}
+
+}  // namespace
+
+TEST_CASE("start() outlasts a file that is removed again and again",
+          "[reclaim][retry]") {
+  TempCacheDir dir;
+  const std::string base = dir.path();
+  const std::string file = live_name(base);
+  started_cache(base)->stop();
+  auto cache = make_cache(base);
+  int not_removed = 0;
+  const auto remove = [&](const std::string& path) {
+    not_removed += ::unlink(path.c_str()) == 0 ? 0 : 1;
+  };
+  const int before = opens_so_far();
+  const int descriptor = next_descriptor();
+
+  SECTION("more often than there are retries") {
+    const DuringEachOpen hook([&](int i) {
+      if (i < 20) {
+        remove(file);
+      }
+    });
+    CHECK(cache->start().has_value());
+    CHECK(opens_so_far() - before == 21);
+    CHECK(exists(file));
+  }
+  SECTION("but not without end") {
+    const DuringEachOpen hook([&](int) { remove(file); });
+    const auto began = std::chrono::steady_clock::now();
+    const auto started = cache->start();
+    CHECK(std::chrono::steady_clock::now() - began < 25s);
+    REQUIRE_FALSE(started.has_value());
+    CHECK(started.error() == CacheError::IoError);
+    CHECK(opens_so_far() - before == 1 + 100 + 5);
+    CHECK(next_descriptor() == descriptor);
+    CHECK_FALSE(exists(file));
+  }
+  SECTION("nor past the time limit of the start") {
+    cache = make_cache(base, ReclaimPolicy::kOff, kLiveSize, 1ms);
+    const DuringEachOpen hook([&](int i) {
+      if (i == 0) {
+        std::this_thread::sleep_for(5ms);
+      }
+      remove(file);
+    });
+    const auto started = cache->start();
+    REQUIRE_FALSE(started.has_value());
+    CHECK(started.error() == CacheError::IoError);
+    CHECK(opens_so_far() - before == 6);
+  }
+  SECTION("with one maximum for all volumes of a start") {
+    const std::string second = dir.path("second.dat");
+    REQUIRE(cache->add_volume(second, kLiveSize).has_value());
+    const DuringEachOpen hook([&](int i) {
+      if (i != 60) {  // the open of the first volume that succeeds
+        remove(i < 60 ? file : live_name(second));
+      }
+    });
+    REQUIRE_FALSE(cache->start().has_value());
+    CHECK(opens_so_far() - before == 61 + 1 + 40 + 5);
+    CHECK(next_descriptor() == descriptor);
+  }
+  CHECK(not_removed == 0);
+}
+
+TEST_CASE("start() pauses and counts when the file still has a name",
+          "[reclaim][retry]") {
+  TempCacheDir dir;
+  const std::string base = dir.path();
+  const std::string file = live_name(base);
+  started_cache(base)->stop();
+  auto cache = make_cache(base);
+  const std::string moved = dir.path("moved");
+  int not_moved = 0;
+  const int before = opens_so_far();
+  const DuringEachOpen hook([&](int) {
+    not_moved += ::rename(file.c_str(), moved.c_str()) == 0 ? 0 : 1;
+  });
+  const auto began = std::chrono::steady_clock::now();
+  const auto started = cache->start();
+  CHECK(std::chrono::steady_clock::now() - began >= 100ms);
+  REQUIRE_FALSE(started.has_value());
+  CHECK(started.error() == CacheError::IoError);
+  CHECK(opens_so_far() - before == 6);
+  CHECK(not_moved == 0);
 }
 
 TEST_CASE("start() never retries a reset refused for a live peer",

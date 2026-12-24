@@ -1747,6 +1747,8 @@ class Volume : public std::enable_shared_from_this<Volume> {
     kNone,
     kLockConflict,      // the shared lifetime lock met an exclusive holder
     kInodeMismatch,     // the file at the path was replaced during the open
+    kFileRemoved,       // the same, and the opened file has no name left: it
+                        // cannot come back, so there is nothing to wait for
     kAmbiguousLock,     // the lock call failed with an error that does not
                         // prove the filesystem lacks locks (ENOLCK, ...)
     kSharingViolation,  // Windows: another handle allows no sharing
