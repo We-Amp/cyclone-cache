@@ -1793,6 +1793,9 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // lock fails with s_init_lock_errno_for_test instead (POSIX).
   static inline std::atomic<int> s_init_lock_failures_for_test{0};
   static inline std::atomic<int> s_init_lock_errno_for_test{0};
+  // Nonzero: every call that would take a byte-range lock on either byte,
+  // shared or exclusive, fails with this errno (POSIX).
+  static inline std::atomic<int> s_all_locks_errno_for_test{0};
   // Opens that hold a descriptor and are about to take the init lock.
   static inline std::atomic<int> s_opens_at_init_lock_for_test{0};
   // Called once (and cleared) by the next open that has its descriptor and
@@ -2064,6 +2067,10 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // gate exclusively).
   OpenRetry _last_open_retry = OpenRetry::kNone;
   bool _unlocked_open_on_ambiguous_lock = false;
+  // The file that this open sequence created and left empty, because it could
+  // not get the init lock (an ambiguous error, POSIX).  Each open() takes it,
+  // and keeps it for the next one only if it ends in the same way.
+  std::optional<FileIdentity> _created_empty;
   // See set_open_wait().
   struct OpenWait {
     std::chrono::steady_clock::time_point deadline;
@@ -2870,7 +2877,8 @@ class Volume : public std::enable_shared_from_this<Volume> {
   Stripe *select_stripe(const CacheKey &key);
   // Body of open() that runs under the exclusive cross-process init
   // lock; see volume.cpp.
-  std::expected<void, CacheError> open_locked(bool created_new);
+  std::expected<void, CacheError> open_locked(
+      bool created_new, const std::optional<FileIdentity> &created_before);
   // Clear all data and write a fresh header.  open_locked() only, before
   // any stripe or handle exists: it has none of close()'s teardown
   // handshake, so on an open volume it would rewrite what live handles use.

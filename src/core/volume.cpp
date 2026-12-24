@@ -472,8 +472,8 @@ constexpr std::array<std::byte, Volume::kTailFillPage> kZeroPage{};
 // to fight).
 
 // Outcome of an advisory-lock attempt.
-// Ambiguous: POSIX only, never from the reset gate's probe, for an errno that
-// neither names a holder nor proves the filesystem has no locks (ENOLCK, ...).
+// Ambiguous: POSIX only, for an errno that neither names a holder nor proves
+// the filesystem has no locks (ENOLCK, ...).
 enum class LockResult : std::uint8_t {
   Acquired,
   Conflict,
@@ -630,6 +630,9 @@ LockResult ofd_lock(int fd, int cmd, int type, std::uint64_t byte) {
   fl.l_start = static_cast<off_t>(byte);
   fl.l_len = 1;
 #ifdef CYCLONE_TEST_SEAMS
+  if (type != F_UNLCK && Volume::s_all_locks_errno_for_test.load() != 0) {
+    return classify_lock_errno(Volume::s_all_locks_errno_for_test.load());
+  }
   if (byte == kInitLockByte && type == F_WRLCK &&
       Volume::s_init_lock_failures_for_test.load() > 0) {
     Volume::s_init_lock_failures_for_test.fetch_sub(1);
@@ -754,8 +757,9 @@ void release_init_lock(int fd, InitLockKind kind) {
 //
 // FAILS CLOSED on an ambiguous errno.  The caller resets ONLY on Acquired and
 // degrades-then-resets ONLY on Unsupported, so this returns Unsupported for a
-// PROVEN no-OFD-support errno and Conflict (= "assume a peer, do not reset")
-// for anything ambiguous -- see ofd_errno_is_persistent_unsupported.
+// PROVEN no-OFD-support errno only -- see ofd_errno_is_persistent_unsupported.
+// Anything ambiguous means "assume a peer, do not reset": Ambiguous on POSIX,
+// Conflict on Windows.  open_locked() has one exception, for its own new file.
 LockResult try_lock_lifetime_exclusive(int fd) {
 #ifdef _WIN32
   HANDLE handle = reinterpret_cast<HANDLE>(_get_osfhandle(fd));
@@ -779,6 +783,11 @@ LockResult try_lock_lifetime_exclusive(int fd) {
   fl.l_start = static_cast<off_t>(kLifetimeLockByte);
   fl.l_len = 1;
   int rc = 0;
+#ifdef CYCLONE_TEST_SEAMS
+  if (Volume::s_all_locks_errno_for_test.load() != 0) {
+    return classify_lock_errno(Volume::s_all_locks_errno_for_test.load());
+  }
+#endif
   do {
     rc = fcntl(fd, F_OFD_SETLK, &fl);
   } while (rc != 0 && errno == EINTR);
@@ -796,7 +805,7 @@ LockResult try_lock_lifetime_exclusive(int fd) {
   if (ofd_errno_is_persistent_unsupported(e)) {
     return LockResult::Unsupported;
   }
-  return LockResult::Conflict;
+  return LockResult::Ambiguous;
 #endif
 }
 
@@ -804,6 +813,9 @@ LockResult try_lock_lifetime_exclusive(int fd) {
 // The fcntl of lock_lifetime_shared: 0, or the errno it failed with.
 int shared_lifetime_errno(int fd) {
 #ifdef CYCLONE_TEST_SEAMS
+  if (Volume::s_all_locks_errno_for_test.load() != 0) {
+    return Volume::s_all_locks_errno_for_test.load();
+  }
   if (Volume::s_shared_lock_failures_for_test.load() > 0) {
     Volume::s_shared_lock_failures_for_test.fetch_sub(1);
     return Volume::s_shared_lock_errno_for_test.load();
@@ -2012,7 +2024,7 @@ void gc_superseded_volumes(const std::vector<Volume*>& live_volumes,
       // live peer holds the shared lock (skip); the persistent-unsupported
       // errno classification (ofd_errno_is_persistent_unsupported) is already
       // folded into try_lock_lifetime_exclusive, which returns Unsupported ONLY
-      // for a proven no-lock medium and Conflict for every ambiguous errno.
+      // for a proven no-lock medium and Ambiguous for every ambiguous errno.
       if (probe == LockResult::Acquired) {
         // Holding the EXCLUSIVE lifetime lock (I1): no peer holds the shared
         // one.  Two more proofs, both REQUIRED, before we unlink:
@@ -3048,6 +3060,8 @@ bool is_on_copy_on_write_fs([[maybe_unused]] int fd) {
 
 std::expected<void, CacheError> Volume::open() {
   _last_open_retry = OpenRetry::kNone;
+  // For this attempt only: later the same inode can be another file.
+  const auto created_before = std::exchange(_created_empty, std::nullopt);
   if (_fd >= 0) {
     return make_unexpected(CacheError::AlreadyOpen);
   }
@@ -3188,6 +3202,15 @@ std::expected<void, CacheError> Volume::open() {
   const LockResult locked = acquire_init_lock(_fd, init_lock, wait.deadline,
                                               _unlocked_open_on_ambiguous_lock);
   if (locked != LockResult::Acquired) {
+#ifndef _WIN32
+    if (struct stat st{}; locked == LockResult::Ambiguous &&
+                          ::fstat(_fd, &st) == 0 && st.st_size == 0) {
+      const FileIdentity file{st.st_dev, st.st_ino};
+      if (created_new || created_before == file) {
+        _created_empty = file;  // see open_locked
+      }
+    }
+#endif
     close();
     if (locked == LockResult::Conflict) {
       // Never go ahead without the lock: its holder may be writing the layout.
@@ -3212,7 +3235,7 @@ std::expected<void, CacheError> Volume::open() {
   }
 #endif
 
-  auto result = open_locked(created_new);
+  auto result = open_locked(created_new, created_before);
   release_init_lock(_fd, init_lock);
   if (!result) {
     close();
@@ -3292,7 +3315,8 @@ std::expected<void, CacheError> Volume::check_attach(
 // validation/allocation, header validation, reset when needed, and stripe
 // (directory) initialization.  Error paths return without cleanup; open()
 // releases the lock and closes the volume on failure.
-std::expected<void, CacheError> Volume::open_locked(bool created_new) {
+std::expected<void, CacheError> Volume::open_locked(
+    bool created_new, const std::optional<FileIdentity>& created_before) {
   CYCLONE_STAT_STRUCT st;
   if (CYCLONE_FSTAT(_fd, &st) < 0) {
     return make_unexpected(CacheError::IoError);
@@ -3480,7 +3504,16 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
     provenance = ResetProvenance::FreshInode;
   } else if (needs_reset) {
     const LockResult ex = try_lock_lifetime_exclusive(_fd);
-    if (ex == LockResult::Unsupported) {
+    // Where every lock call fails with an unclear error, only the last attempt
+    // goes on, and by then the file exists.  It still counts as new if an
+    // earlier attempt of this same open sequence created it and it is still
+    // empty: it is this opener's own file, as with created_new above.  Every
+    // other file is refused here, an empty one included.
+    if (ex == LockResult::Ambiguous && _lock_degraded_open && st.st_size == 0 &&
+        created_before && created_before == backing_identity()) {
+      created_new = true;
+      provenance = ResetProvenance::FreshInode;
+    } else if (ex == LockResult::Unsupported) {
       // The reset gate FAILS CLOSED on ambiguity: try_lock_lifetime_exclusive
       // returns Unsupported ONLY for a PROVEN no-lock-support medium (POSIX:
       // EINVAL / ENOTSUP / EOPNOTSUPP; Win32: ERROR_NOT_SUPPORTED /

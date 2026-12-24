@@ -640,6 +640,7 @@ struct SeamReset {
     Volume::s_reclaim_fs_magic_for_test.store(0);
     Volume::s_shared_lock_failures_for_test.store(0);
     Volume::s_init_lock_failures_for_test.store(0);
+    Volume::s_all_locks_errno_for_test.store(0);
     Volume::s_reclaim_dir_hook_for_test.store(nullptr);
   }
 };
@@ -1461,6 +1462,105 @@ TEST_CASE("An unclear error on the init lock is not an open without it",
     fail(ENOTSUP, 1);
     REQUIRE(cache->start().has_value());
     CHECK(cache->stats().lock_degraded_opens == 0);
+  }
+}
+
+TEST_CASE("A volume can be created where every lock call fails unclearly",
+          "[reclaim][lock]") {
+  const SeamReset reset;
+  TempCacheDir dir("nolocks");
+  const std::string file = live_name(dir.path());
+  const auto size = [&] { return fs::file_size(utf8_to_path(file)); };
+  const auto leave = [&](const std::string& content) {
+    std::ofstream(utf8_to_path(file), std::ios::binary) << content;
+  };
+  const int error = GENERATE(ENOLCK, EPERM, ENOSYS);
+  CAPTURE(error);
+
+  SECTION("a new one, and again on the next start") {
+    Volume::s_all_locks_errno_for_test.store(error);
+    {
+      auto cache = make_cache(dir.path());
+      REQUIRE(cache->start().has_value());
+      CHECK(cache->stats().lock_degraded_opens == 1);
+      CHECK(cache->write_sync(CacheKey("k"), 1).has_value());
+    }
+    auto again = make_cache(dir.path());
+    REQUIRE(again->start().has_value());
+    CHECK(again->stats().lock_degraded_opens == 1);
+    CHECK(again->stats().resets_under_degraded_gate == 0);
+  }
+  SECTION("not over an empty file that somebody else left behind") {
+    leave("");
+    const FileIdentity identity = identity_of(file);
+    const auto modified = fs::last_write_time(utf8_to_path(file));
+    Volume::s_all_locks_errno_for_test.store(error);
+    auto cache = make_cache(dir.path());
+    const auto started = cache->start();
+    REQUIRE_FALSE(started.has_value());
+    CHECK(started.error() == CacheError::ResetRefusedLivePeer);
+    CHECK(size() == 0);
+    CHECK(identity_of(file) == identity);
+    const bool untouched = fs::last_write_time(utf8_to_path(file)) == modified;
+    CHECK(untouched);
+  }
+  SECTION("not over a process that holds the file") {
+    leave("");
+    const HeldLock peer(file, kLifetimeByte, F_RDLCK);
+    REQUIRE(peer.held());
+    Volume::s_init_lock_errno_for_test.store(error);
+    Volume::s_init_lock_failures_for_test.store(1000);
+    auto cache = make_cache(dir.path());
+    const auto started = cache->start();
+    REQUIRE_FALSE(started.has_value());
+    CHECK(started.error() == CacheError::ResetRefusedLivePeer);
+    CHECK(size() == 0);
+  }
+  SECTION("not over a file with content") {
+    leave("x");
+    Volume::s_all_locks_errno_for_test.store(error);
+    auto cache = make_cache(dir.path());
+    const auto started = cache->start();
+    REQUIRE_FALSE(started.has_value());
+    CHECK(started.error() == CacheError::ResetRefusedLivePeer);
+    CHECK(size() == 1);
+  }
+  SECTION("not over another empty file than the one it created") {
+    Volume::s_all_locks_errno_for_test.store(error);
+    VolumeConfig config;
+    config.path = file;
+    config.size = kLiveSize;
+    Volume volume(config);
+    REQUIRE_FALSE(volume.open().has_value());
+    REQUIRE(volume.last_open_retry() == Volume::OpenRetry::kAmbiguousLock);
+    // Renamed, not removed: its inode number stays taken.
+    fs::rename(utf8_to_path(file), utf8_to_path(file + ".old"));
+    leave("");
+    volume.set_unlocked_open_on_ambiguous_lock(true);
+    const auto opened = volume.open();
+    REQUIRE_FALSE(opened.has_value());
+    CHECK(opened.error() == CacheError::ResetRefusedLivePeer);
+    CHECK(size() == 0);
+  }
+  SECTION("not because of a file created before a successful open") {
+    VolumeConfig config;
+    config.path = file;
+    config.size = kLiveSize;
+    Volume volume(config);
+    Volume::s_all_locks_errno_for_test.store(error);
+    REQUIRE_FALSE(volume.open().has_value());
+    REQUIRE(volume.last_open_retry() == Volume::OpenRetry::kAmbiguousLock);
+    Volume::s_all_locks_errno_for_test.store(0);
+    REQUIRE(volume.open().has_value());
+    volume.close();
+    // The same inode, empty again: what a reused inode number looks like.
+    fs::resize_file(utf8_to_path(file), 0);
+    Volume::s_all_locks_errno_for_test.store(error);
+    volume.set_unlocked_open_on_ambiguous_lock(true);
+    const auto opened = volume.open();
+    REQUIRE_FALSE(opened.has_value());
+    CHECK(opened.error() == CacheError::ResetRefusedLivePeer);
+    CHECK(size() == 0);
   }
 }
 
