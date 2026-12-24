@@ -7,7 +7,6 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <memory>
@@ -22,6 +21,7 @@
 #include <cxxabi.h>
 #endif
 
+#include "../core/steady_condition.hpp"
 #include "../io/win_path.hpp"
 #include "c_error_map.hpp"
 #include "cyclone/cache.hpp"
@@ -108,7 +108,7 @@ struct CycloneCacheHandle : std::enable_shared_from_this<CycloneCacheHandle> {
 
   // Miss callback state
   std::mutex in_flight_mu;
-  std::condition_variable in_flight_drained;
+  cyclone::SteadyCondition in_flight_drained;
   std::unordered_map<std::string, InFlightEntry> in_flight;
   // Recently completed contexts, kept so a stray second done_cb (undefined
   // behaviour per the header) lands on live memory.  A fixed ring: adding

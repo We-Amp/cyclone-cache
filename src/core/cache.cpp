@@ -7,7 +7,6 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdio>
 #include <exception>
 #include <functional>
@@ -31,7 +30,17 @@
 #include "cyclone/plugin/plugin.hpp"
 #include "fork_gate.hpp"
 #include "hit_tracker.hpp"
+#include "steady_condition.hpp"
 #include "volume.hpp"
+
+// Thread cancellation on glibc is a forced unwind (abi::__forced_unwind),
+// which must not be swallowed: the runtime aborts the process if it is.
+#if defined(__GLIBCXX__) && __has_include(<cxxabi.h>)
+#include <cxxabi.h>
+#define CYCLONE_CACHE_FORCED_UNWIND 1
+#else
+#define CYCLONE_CACHE_FORCED_UNWIND 0
+#endif
 
 namespace cyclone {
 
@@ -68,7 +77,7 @@ class DirectorySyncer {
  public:
   DirectorySyncer(std::chrono::milliseconds interval,
                   std::function<void()> sync_fn)
-      : _interval(interval), _sync_fn(std::move(sync_fn)) {}
+      : _interval(bounded_interval(interval)), _sync_fn(std::move(sync_fn)) {}
 
   ~DirectorySyncer() { stop(); }
 
@@ -165,7 +174,7 @@ class DirectorySyncer {
   // Only the sync thread and stop() take _wake_mutex.  A forked child
   // never does: Cache::stop() abandons the syncer there unstopped.
   std::mutex _wake_mutex;
-  std::condition_variable _wake_cv;
+  SteadyCondition _wake_cv;
   std::thread _thread;
 };
 

@@ -340,8 +340,9 @@ uint64_t HitTracker::total_pending_hits() const {
 
 void HitTracker::flush_thread_func() {
   // Never past max_idle_wait, and never a zero wait (a busy loop).
-  const auto idle_wait =
-      std::max(_config.max_idle_wait, std::chrono::milliseconds(1));
+  const auto idle_wait = bounded_interval(
+      std::max(_config.max_idle_wait, std::chrono::milliseconds(1)));
+  const auto flush_interval = bounded_interval(_config.flush_interval);
   while (_running.load()) {
     {
       // Waits only; no other lock is taken while _wake_mutex is held, so
@@ -365,7 +366,7 @@ void HitTracker::flush_thread_func() {
       if (_running.load() && !_flush_soon.load(std::memory_order_seq_cst) &&
           _pending_entries.load(std::memory_order_relaxed) > 0) {
         const auto sleep_end =
-            std::chrono::steady_clock::now() + _config.flush_interval;
+            std::chrono::steady_clock::now() + flush_interval;
         _wake_cv.wait_until(lock, sleep_end, [this] {
           return !_running.load() ||
                  _flush_soon.load(std::memory_order_seq_cst);
