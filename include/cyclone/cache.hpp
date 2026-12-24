@@ -372,8 +372,8 @@ class Cache {
 
   Cache(const Cache &) = delete;
   Cache &operator=(const Cache &) = delete;
-  Cache(Cache &&) = default;
-  Cache &operator=(Cache &&) = default;
+  // Not movable either: the background threads and the optimization engine
+  // hold its address.  Move the unique_ptr create() returns.
 
   static std::expected<std::unique_ptr<Cache>, CacheError> create(
       const CacheConfig &config);
