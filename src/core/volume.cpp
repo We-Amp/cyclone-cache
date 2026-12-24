@@ -2086,7 +2086,8 @@ void gc_superseded_volumes(const std::vector<Volume*>& live_volumes,
 // in one of three places: past the shared lock (the lifetime probe conflicts),
 // inside the init lock (the init try-lock conflicts), or before the init lock
 // (it waits, then finds that the name is no longer its inode, fails with
-// OpenRetry::kFileRemoved, and Cache::start() opens again).
+// OpenRetry::kFileRemoved, or kInodeMismatch when it only attaches, and
+// Cache::start() opens again).
 //
 // Windows needs neither lock: every opener keeps a handle for as long as it
 // uses the volume, so an open that allows no sharing succeeds only when no
@@ -3266,7 +3267,8 @@ std::expected<void, CacheError> Volume::open() {
   release_init_lock(_fd, init_lock);
   if (!result) {
 #ifndef _WIN32
-    if (struct stat st{}; _last_open_retry == OpenRetry::kInodeMismatch &&
+    if (struct stat st{}; !attaches() &&
+                          _last_open_retry == OpenRetry::kInodeMismatch &&
                           ::fstat(_fd, &st) == 0 && st.st_nlink == 0) {
       _last_open_retry = OpenRetry::kFileRemoved;
     }

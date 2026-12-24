@@ -6,6 +6,7 @@
 // refusal the whole directory has to be what it was.
 
 #include <algorithm>
+#include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
 #include <chrono>
@@ -19,6 +20,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -30,6 +32,7 @@
 
 #ifndef _WIN32
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -323,6 +326,113 @@ TEST_CASE("attach only: a file removed during the open is not made again",
 }
 
 #ifndef _WIN32
+namespace {
+
+// Calls `step` in every open, when it has the file open and does not hold the
+// init lock yet.
+class DuringEachOpen {
+ public:
+  explicit DuringEachOpen(std::function<void()> step) {
+    g_before_init_lock = std::move(step);
+    Volume::s_before_init_lock_hook_for_test.store(&call);
+  }
+  ~DuringEachOpen() { Volume::s_before_init_lock_hook_for_test.store(nullptr); }
+  DuringEachOpen(const DuringEachOpen&) = delete;
+  DuringEachOpen& operator=(const DuringEachOpen&) = delete;
+
+ private:
+  static void call() {
+    Volume::s_before_init_lock_hook_for_test.store(&call);  // it runs once
+    g_before_init_lock();
+  }
+};
+
+bool is_file(int fd, const struct stat& file) {
+  struct stat st{};
+  return ::fstat(fd, &st) == 0 && st.st_dev == file.st_dev &&
+         st.st_ino == file.st_ino;
+}
+
+}  // namespace
+
+TEST_CASE("An opener that only attaches pauses when the file was removed",
+          "[attach][multiprocess][open][retry]") {
+  using namespace std::chrono_literals;
+  using Clock = std::chrono::steady_clock;
+  const bool attach_only = GENERATE(true, false);
+  CAPTURE(attach_only);
+  TempCacheDir tmp;
+  const std::string file = create_volume(tmp.path(), kSize, "key");
+  const std::string spare = tmp.path("spare");
+  auto cache = make_cache(tmp.path(), attach_only ? kSize : 0, attach_only);
+  // An earlier start, which found the size in the file, changes nothing.
+  REQUIRE(cache->start().has_value());
+  cache->stop();
+
+  SECTION("and counts it as a retry") {
+    // Another file is there at once, but it is removed during the next open.
+    const int before = Volume::s_opens_at_init_lock_for_test.load();
+    const auto began = Clock::now();
+    {
+      const DuringEachOpen hook([&] {
+        fs::copy_file(file, spare);
+        fs::rename(spare, file);
+      });
+      const auto started = cache->start();
+      REQUIRE_FALSE(started.has_value());
+      CHECK(started.error() == CacheError::IoError);
+    }
+    CHECK(Clock::now() - began >= 100ms);
+    CHECK(Volume::s_opens_at_init_lock_for_test.load() - before == 6);
+    REQUIRE(cache->start().has_value());
+    CHECK(has(*cache, "key"));
+  }
+  SECTION("and finds the file its owner made meanwhile") {
+    // The file comes back once the first attempt has failed and closed its
+    // descriptor.  Only when that takes longer than the pause can the start
+    // still miss it, so that is tried again.
+    bool found = false;
+    for (int tries = 0; tries < 50 && !found; ++tries) {
+      fs::copy_file(file, spare);
+      struct stat removed{};
+      REQUIRE(::stat(file.c_str(), &removed) == 0);
+      std::atomic<int> opened{-1};
+      std::atomic<bool> done{false};
+      std::thread owner([&] {
+        while (!done && (opened < 0 || is_file(opened, removed))) {
+          std::this_thread::sleep_for(100us);
+        }
+        ::rename(spare.c_str(), file.c_str());
+      });
+      Clock::time_point removed_at;
+      std::expected<void, CacheError> started;
+      {
+        const DuringEachOpen hook([&] {
+          if (opened >= 0) {
+            return;
+          }
+          removed_at = Clock::now();
+          ::unlink(file.c_str());
+          for (int fd = 0; fd < 1024 && opened < 0; ++fd) {
+            if (is_file(fd, removed)) {
+              opened = fd;
+            }
+          }
+        });
+        started = cache->start();
+      }
+      const auto took = Clock::now() - removed_at;
+      done = true;
+      owner.join();
+      REQUIRE(opened >= 0);
+      REQUIRE(took >= 20ms);
+      found = started.has_value();
+    }
+    REQUIRE(found);
+    CHECK(has(*cache, "key"));
+  }
+}
+
 TEST_CASE("attach only: waits a limited time for another opener",
           "[attach][multiprocess][open]") {
   TempCacheDir tmp;

@@ -588,12 +588,14 @@ std::optional<SmallTierSizes> compute_small_tier_sizes(
 // open without the lifetime lock when the lock call keeps failing with an
 // error that proves nothing: a cache without it is better than no cache.
 //
-// A file that was removed during its open is not worth a pause: it is gone, and
-// the next open finds or creates another one.  Where a cleanup runs while the
-// cache is opened and closed all the time, that can happen more often in a row
-// than there are retries.  So such an open is repeated at once and does not
-// count as a retry, until `deadline` and at most `reopens_left` times, which
-// all volumes of a start share.  After that it is retried like the others.
+// A file that was removed during its open is not worth a pause for an opener
+// that may create it: it is gone, and the next open finds or creates another
+// one.  Where a cleanup runs while the cache is opened and closed all the time,
+// that can happen more often in a row than there are retries.  So such an open
+// is repeated at once and does not count as a retry, until `deadline` and at
+// most `reopens_left` times, which all volumes of a start share.  After that it
+// is retried like the others.  An opener that only attaches (without a size, or
+// attach_only) always pauses: the owner needs time to create the file again.
 //
 // The wait for other openers ends at the deadline of the whole start
 // (CacheConfig::open_wait_limit), and running into it is not retried.  So other
