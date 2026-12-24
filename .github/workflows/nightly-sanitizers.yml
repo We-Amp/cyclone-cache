@@ -78,7 +78,7 @@ jobs:
           ASAN_SYMBOLIZER_PATH="/usr/bin/llvm-symbolizer-${CLANG_VERSION}" \
           UBSAN_OPTIONS=print_stacktrace=1 \
           LSAN_OPTIONS="suppressions=${GITHUB_WORKSPACE}/tools/lsan_suppressions.txt" \
-            ./cyclone-tests "[stress]"
+            ./cyclone-tests "[nightly]"
 
   tsan:
     name: TSan (clang-20)
@@ -118,7 +118,7 @@ jobs:
         run: |
           cd build-tsan
           TSAN_OPTIONS="suppressions=${GITHUB_WORKSPACE}/tools/tsan_suppressions.txt:external_symbolizer_path=/usr/bin/llvm-symbolizer-${CLANG_VERSION}" \
-            ./cyclone-tests "[stress]"
+            ./cyclone-tests "[nightly]"
 
   flush-mode:
     name: Tests with flush-mode eviction

@@ -10,11 +10,12 @@
 // interleaving of the borrow-vs-wrap and write-lock contention
 // paths.  The seed is drawn per run and PRINTED, so any failure is replayable:
 //   CYCLONE_STRESS_SECONDS=60 CYCLONE_STRESS_SEED=<printed> ./cyclone-tests
-//   "[stress]"
+//   "[nightly]"
 //
 // Both cases are HIDDEN by default (leading-dot tag) so the normal test run is
 // untouched; the ASan + UBSan and TSan jobs of nightly-sanitizers.yml select
-// them with "[stress]" and a time budget.
+// them with "[nightly]" and a time budget ("[stress]" also matches cases of the
+// normal run).
 //
 // Env knobs:
 //   CYCLONE_STRESS_SECONDS  wall-clock budget per case (default 2s when unset,
@@ -234,6 +235,14 @@ TEST_CASE("randomized borrow-vs-wrap stress", "[.stress][nightly][borrow]") {
   }
 
   std::this_thread::sleep_for(p.budget);
+  // A short budget can end before the first wrap, which is what this case is
+  // about; a sanitizer build needs a few seconds for it.
+  const auto wrap_limit =
+      std::chrono::steady_clock::now() + std::chrono::seconds(60);
+  while (cache->stats().write_buffer_wraps == 0 &&
+         std::chrono::steady_clock::now() < wrap_limit) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  }
   stop.store(true, std::memory_order_relaxed);
   for (auto &w : workers) {
     w.join();
@@ -253,6 +262,10 @@ TEST_CASE("randomized borrow-vs-wrap stress", "[.stress][nightly][borrow]") {
 
   INFO("seed=" << p.seed << " -- replay with CYCLONE_STRESS_SEED to reproduce");
   REQUIRE(mismatches.load() == 0);
+  // Without these the case would also pass when nothing ran.
+  REQUIRE(hits.load() > 0);
+  REQUIRE(writes.load() > 0);
+  REQUIRE(stats.write_buffer_wraps > 0);
 }
 
 // ---------------------------------------------------------------------------
@@ -294,6 +307,7 @@ TEST_CASE("randomized write-lock contention stress",
   std::atomic<bool> stop{false};
   std::atomic<uint64_t> mismatches{0};
   std::atomic<uint64_t> ops{0};
+  std::atomic<uint64_t> hits{0};
   std::vector<std::thread> workers;
   workers.reserve(size_t{writers} + readers);
 
@@ -325,6 +339,8 @@ TEST_CASE("randomized write-lock contention stress",
           auto content = rh->content();
           if (!content_matches(id, content)) {
             mismatches.fetch_add(1, std::memory_order_relaxed);
+          } else {
+            hits.fetch_add(1, std::memory_order_relaxed);
           }
         }
         jitter(rng);
@@ -338,8 +354,9 @@ TEST_CASE("randomized write-lock contention stress",
     w.join();
   }
 
-  std::printf("[stress][writelock] done: ops=%llu mismatches=%llu\n",
+  std::printf("[stress][writelock] done: ops=%llu hits=%llu mismatches=%llu\n",
               static_cast<unsigned long long>(ops.load()),
+              static_cast<unsigned long long>(hits.load()),
               static_cast<unsigned long long>(mismatches.load()));
   std::fflush(stdout);
 
@@ -347,4 +364,6 @@ TEST_CASE("randomized write-lock contention stress",
 
   INFO("seed=" << p.seed << " -- replay with CYCLONE_STRESS_SEED to reproduce");
   REQUIRE(mismatches.load() == 0);
+  REQUIRE(ops.load() > 0);
+  REQUIRE(hits.load() > 0);
 }
