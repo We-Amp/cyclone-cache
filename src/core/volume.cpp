@@ -3490,7 +3490,7 @@ std::expected<void, CacheError> Volume::open_locked(bool created_new) {
   // probe (holding_exclusive), or -- for created_new / degraded -- with no
   // peer possible.
   if (needs_reset) {
-    auto reset_result = reset();
+    auto reset_result = reset(/*had_content=*/st.st_size != 0);
     if (!reset_result) {
       if (holding_exclusive) {
         unlock_lifetime(_fd);
@@ -3779,7 +3779,7 @@ std::expected<void, CacheError> Volume::write_header(
   return {};
 }
 
-std::expected<void, CacheError> Volume::reset() {
+std::expected<void, CacheError> Volume::reset(bool had_content) {
   if (_fd < 0) {
     return make_unexpected(CacheError::NotInitialized);
   }
@@ -3868,6 +3868,14 @@ std::expected<void, CacheError> Volume::reset() {
     stripe_offset += stripe_size;
   }
 
+  // The header below vouches for the zeroed directories, so after a power
+  // loss it must not be there without them: an old directory behind it would
+  // be adopted.  A new file has no old directory.  A filesystem that cannot
+  // flush at all gives no such order, and still gets its volume.
+  if (had_content && fsync_fd() != 0 && (errno == EIO || is_disk_full(errno))) {
+    return make_unexpected(CacheError::IoError);
+  }
+
   // publish the header LAST, after the directory region has
   // been zeroed, making a valid header an init-complete marker for reset():
   // a creator that dies mid-reset leaves a missing/invalid header behind,
@@ -3893,7 +3901,8 @@ std::expected<void, CacheError> Volume::reset() {
     return write_result;
   }
 
-  // Sync to ensure the header and zeroed directory are on disk
+  // Sync to ensure the header and zeroed directory are on disk.  A failure
+  // is harmless: without this header the next open resets again.
   fsync_fd();
 
   return {};
@@ -6226,6 +6235,7 @@ VolumeStats Volume::stats() const {
   result.writes = _writes.load();
   result.evictions = _evictions.load();
   result.directory_syncs = _directory_syncs.load();
+  result.directory_sync_failures = _directory_sync_failures.load();
   result.fsyncs = _fsyncs.load();
   result.readahead_hints_issued = _readahead_hints.load();
   result.cold_readahead_hints =
@@ -6668,9 +6678,14 @@ std::expected<void, CacheError> Volume::commit_write_impl(
     // point a newer live entry of this key at them.  The first publish
     // round's wrap fence (snap_at_commit) gives up then.
     lock.unlock();
-    fsync_fd();
+    const bool flushed = fsync_fd() == 0;
     lock.lock();
 #endif
+    if (!flushed) {
+      // Not durable, so not published: the bytes stay dead space, like any
+      // fill whose insert never ran, and the key keeps what it had.
+      return make_unexpected(CacheError::IoError);
+    }
   }
 
   // Calculate offset relative to stripe start for directory entry
@@ -8269,8 +8284,11 @@ std::expected<void, CacheError> Volume::commit_alternate_write_once(
     // Another process can still wrap the stripe while this flush runs (the
     // write lock is released); the wrap fence before the publish below
     // covers it.
-    fsync_fd();
+    const bool flushed = fsync_fd() == 0;
 #endif
+    if (!flushed) {
+      return make_unexpected(CacheError::IoError);  // as in commit_write_impl
+    }
   }
 
   if (carry_forward) {
@@ -10004,6 +10022,13 @@ int Volume::fsync_fd() const {
   }
 #endif
   _fsyncs.fetch_add(1, std::memory_order_relaxed);
+#ifdef CYCLONE_TEST_SEAMS
+  if (const int error = s_fsync_errno_for_test.load(std::memory_order_relaxed);
+      error != 0) {
+    errno = error;
+    return -1;
+  }
+#endif
   return CYCLONE_FSYNC(_fd);
 }
 
@@ -10065,8 +10090,10 @@ std::expected<void, CacheError> Volume::fsync_volume() const {
 //   (F_FULLFSYNC would).  We accept the weaker guarantee: the bounded-loss
 //   window widens by whatever the drive cache holds.
 // - Windows: FlushFileBuffers on the file handle alone does NOT flush dirty
-//   mapped-view pages; each directory view needs FlushViewOfFile followed by
-//   FlushFileBuffers (MappedFile::sync(SyncMode::Sync) does both).
+//   mapped-view pages, and documents are stored through a view too.  So the
+//   data areas get FlushViewOfFile, then one FlushFileBuffers makes them
+//   durable, and only then each directory view gets FlushViewOfFile followed
+//   by FlushFileBuffers (MappedFile::sync(SyncMode::Sync) does both).
 std::expected<void, CacheError> Volume::sync_directory() const {
   if (_fd < 0) {
     return make_unexpected(CacheError::NotInitialized);
@@ -10074,18 +10101,39 @@ std::expected<void, CacheError> Volume::sync_directory() const {
 
   bool failed = false;
 
-#ifndef _WIN32
+#ifdef _WIN32
+  // Documents are stored through the mapped view here, and FlushFileBuffers
+  // does not write a view's dirty pages: hand those to the file first.
+  for (const auto& stripe : _stripes) {
+    auto region = _mapped_file->map_region(
+        stripe->data_offset,
+        stripe->offset + stripe->size - stripe->data_offset,
+        MappedFile::MapMode::ReadWrite);
+    if (!region) {
+      failed = true;
+      continue;
+    }
+    if (_mapped_file->sync(*region, MappedFile::SyncMode::Async)) {
+      failed = true;
+    }
+    _mapped_file->unmap_region(*region);
+  }
+#endif
   // Data-before-directory: fsync the data fd FIRST so pwrite'd document data
   // (and, on Linux, any mmap-dirtied inode pages) is durable before we publish
   // the directory entries that point at it below.  With per-write fsync gone
   // this ordering is what keeps a crash-surviving append entry
   // pointing at durable data, so a torn/unsynced append degrades to a miss
-  // rather than a dangling entry.  (Windows flushes data as part of each
-  // region's FlushFileBuffers, so no separate step is needed there.)
+  // rather than a dangling entry.
   if (!fsync_volume().has_value()) {
     failed = true;
   }
-#endif
+  if (failed) {
+    // The data may not be on disk, so do not push the entries that point at
+    // it there either.  The next interval retries both.
+    note_directory_sync_failure();
+    return make_unexpected(CacheError::IoError);
+  }
 
   // Best-effort across stripes: attempt every region each cycle, remember
   // the first failure, report it at the end.  The next interval retries.
@@ -10105,10 +10153,27 @@ std::expected<void, CacheError> Volume::sync_directory() const {
   }
 
   if (failed) {
+    note_directory_sync_failure();
     return make_unexpected(CacheError::IoError);
   }
   _directory_syncs.fetch_add(1, std::memory_order_relaxed);
   return {};
+}
+
+void Volume::note_directory_sync_failure() const {
+  _directory_sync_failures.fetch_add(1, std::memory_order_relaxed);
+  // One line per volume and hour: a failing disk fails every interval.
+  constexpr uint64_t kQuietNs = uint64_t{3600} * 1'000'000'000;
+  const uint64_t now = steady_now_ns();
+  uint64_t last = _sync_failure_logged_ns.load(std::memory_order_relaxed);
+  if ((last == 0 || now - last >= kQuietNs) &&
+      _sync_failure_logged_ns.compare_exchange_strong(
+          last, now, std::memory_order_relaxed)) {
+    std::fprintf(stderr,
+                 "cyclone: could not flush volume %s to disk; a crash can lose "
+                 "recently cached entries\n",
+                 _config.path.c_str());
+  }
 }
 
 }  // namespace cyclone

@@ -199,6 +199,7 @@ struct CacheStats {
 
     // Durability (see below)
     uint64_t directory_syncs;  // Completed periodic directory syncs
+    uint64_t directory_sync_failures;  // Failed ones; expected 0
     uint64_t fsyncs;           // Every raw fd fsync, all volumes, all causes
 
     // Wrap-cadence telemetry (aggregated across volumes)
@@ -330,7 +331,8 @@ few directory entries for the object count; see `VolumeStats` in
 
 `fsyncs` counts every raw `fsync` on the volume files: per-write syncs when
 `VolumeConfig::sync_on_write` is set, the periodic `DirectorySyncer`
-(`directory_syncs` counts its completed cycles), HitTracker flushes
+(`directory_syncs` counts its completed cycles, `directory_sync_failures` the
+ones in which a flush failed), HitTracker flushes
 (`hit_flush_fsyncs`, only with `CacheConfig::fsync_after_hit_flush`), and
 syncs at initialisation and removal. With the
 default `sync_on_write = false` it should grow at about the sync interval,
@@ -393,7 +395,8 @@ fields, `bucket_full_evictions`, the alternate counters, the RAM-coherence
 counters, the five wrap-retention counters and the three carry-forward
 counters, in that append-only order. The
 stripe geometry, HitTracker flush,
-`directory_syncs`, `fsyncs` and `readahead_hints_issued` fields are C++-only.
+`directory_syncs`, `directory_sync_failures`, `fsyncs` and
+`readahead_hints_issued` fields are C++-only.
 
 ```cpp
 void reset_stats();

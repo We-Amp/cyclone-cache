@@ -961,7 +961,7 @@ std::expected<void, CacheError> Cache::start() {
           // Cache::stop()), so this acquisition cannot deadlock with it.
           std::shared_lock lock(impl->reader_gate());
           for (auto &volume : impl->volumes) {
-            (void)volume->sync_directory();  // Best-effort; ignore errors
+            (void)volume->sync_directory();  // Best-effort; counts errors
           }
         });
     _impl->directory_syncer->start();
@@ -1450,6 +1450,7 @@ CacheStats Cache::stats() const {
     tier.tag_collision_evictions += vs.volume_tag_collision_evictions;
     result.evictions += vs.evictions;
     result.directory_syncs += vs.directory_syncs;
+    result.directory_sync_failures += vs.directory_sync_failures;
     result.fsyncs += vs.fsyncs;
     result.readahead_hints_issued += vs.readahead_hints_issued;
     result.cold_readahead_hints += vs.cold_readahead_hints;

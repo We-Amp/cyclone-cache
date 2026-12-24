@@ -89,6 +89,9 @@ struct CacheStats {
   // Completed periodic directory syncs across all volumes (persistent mode;
   // see CacheConfig::directory_sync_interval)
   uint64_t directory_syncs = 0;
+  // Periodic directory syncs that failed (a flush reported an error).  While
+  // it grows, a crash can lose more than one interval of entries.
+  uint64_t directory_sync_failures = 0;
 
   // Total raw fd fsyncs across all volumes (per-write + periodic +
   // init/removal).  Convoy instrument.

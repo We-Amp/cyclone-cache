@@ -992,8 +992,9 @@ struct VolumeStats {
   uint64_t reads = 0;
   uint64_t writes = 0;
   uint64_t evictions = 0;
-  uint64_t directory_syncs = 0;  // Completed sync_directory() calls
-  uint64_t fsyncs = 0;           // Total raw fd fsyncs performed
+  uint64_t directory_syncs = 0;          // Completed sync_directory() calls
+  uint64_t directory_sync_failures = 0;  // Failed ones
+  uint64_t fsyncs = 0;                   // Total raw fd fsyncs performed
 
   // Large-document readahead hints actually issued on the disk read path
   // (see VolumeConfig::readahead_min_bytes).  Counts only the hints that
@@ -1933,6 +1934,8 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // authoritative durability contract lives on the implementation in
   // volume.cpp.
   std::expected<void, CacheError> sync_directory() const;
+  // Counts a failed sync_directory() and says so on stderr, now and then.
+  void note_directory_sync_failure() const;
 
   // Called by WriteHandle to commit data (internal use)
   std::expected<void, CacheError> commit_write(
@@ -2276,6 +2279,8 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // that the periodic directory sync actually ran; used by the power-loss
   // regression test.
   mutable std::atomic<uint64_t> _directory_syncs{0};
+  mutable std::atomic<uint64_t> _directory_sync_failures{0};
+  mutable std::atomic<uint64_t> _sync_failure_logged_ns{0};  // 0 = never
 
   // Total raw fd fsyncs performed by this volume (init + per-write when
   // sync_on_write is set + removal + periodic directory sync).  Instrument
@@ -2853,7 +2858,8 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // Clear all data and write a fresh header.  open_locked() only, before
   // any stripe or handle exists: it has none of close()'s teardown
   // handshake, so on an open volume it would rewrite what live handles use.
-  std::expected<void, CacheError> reset();
+  // `had_content`: the file may hold an older volume's directories.
+  std::expected<void, CacheError> reset(bool had_content);
   // `exclusive` = this opener proved it has no live peer (it holds the
   // exclusive lifetime lock, or created the inode): only then may it touch
   // the shared reader-exclusion state (see repair_wrap_state).
