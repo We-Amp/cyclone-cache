@@ -314,7 +314,10 @@ The read hot path is lock-free (the read-path scaling series). Before refactorin
    Guard: `tests/integration/test_lockfree_read_races.cpp`.
 2. **Commit ordering: data durable BEFORE directory insert**
    (the "ORDERING INVARIANT (power loss)" comment in `Volume::commit_write`).
-   Guard: `tests/integration/test_power_loss.cpp`.
+   Guard: `tests/integration/test_power_loss.cpp` ("A commit publishes its
+   document only after the data flush", with `sync_on_write`; POSIX only). The
+   same order inside the periodic `Volume::sync_directory()` (data fsync, then
+   directory msync) has no test: keep it by review.
 3. **Dekker handshake** — writer stores wrap_intent then loads
    borrow/lease; reader stamps borrow/lease then loads intent; all `seq_cst`
    (the wrap-intent Dekker proof in `Volume::allocate_write_slot`). Don't reorder or weaken the memory
