@@ -21,6 +21,35 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- **`Cache::start()` ended with an exception when the process could not start
+  another thread, and the cache could not be used or started again.** It now
+  returns `InternalError`, stops what it had started, and can be called again.
+- **The library's threads could take signals meant for the application.** A
+  server that waits for `SIGTERM` or `SIGCHLD` could miss one. They now block
+  every signal sent to the process; faults of their own still reach a crash
+  handler. A helper process that an optimization plugin starts inherits that
+  mask and should reset it.
+- **A write lock left by a killed process is freed when the volume is opened
+  again**, instead of by the first write that runs into it.
+- **A process that found every lock slot taken, or had no file descriptor
+  left, never tried to get a slot again.** If such a process was killed during a
+  write, others waited up to 5 seconds. It now tries again every 30 seconds.
+- **A very long `hit_flush_interval` or `directory_sync_interval` made a
+  background thread run without pause.** Intervals are now limited to a year.
+- **On Linux systems with a glibc older than 2.30, setting the clock back
+  stalled the background flush and directory sync, and timed drains, for as
+  long as the step.**
+- **A failed allocation while an LRU RAM cache entry was replaced lost the
+  entry or the count of the memory in use.**
+- **Windows: a disk error during a write ended the process.** The write now
+  fails with `IoError`.
+- **Windows: a volume path that is not valid UTF-8 threw an exception from
+  `Cache::add_volume()`.** It now returns `InvalidConfiguration`.
+- **Windows: an open without a size could take an older cache file** after the
+  size was changed and changed back.
+- **Two processes using one path without multi-process mode overwrote each
+  other's entries without a word.** The second open now prints a warning, and
+  the fork documentation says when multi-process mode is needed.
 - **Stopping or destroying a cache could occasionally hang when the
   optimization engine is enabled.** `Cache::stop()` and the destructor waited
   forever for an optimization thread that missed the stop signal because it
@@ -508,6 +537,9 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Removed
 
+- **`cyclone::Cache` can no longer be moved.** Destroying an object that had
+  been moved from crashed. Move the `std::unique_ptr` that `Cache::create()`
+  returns instead.
 - The unused internal I/O executor (`src/io/executor.cpp`,
   `src/core/thread_util.hpp`); nothing public changes.
 

@@ -106,7 +106,8 @@ typedef struct CycloneReadHandle CycloneReadHandle;
  * -------------------------------------------------------------------------- */
 
 typedef struct {
-  const char *cache_path;
+  const char *cache_path; /* UTF-8, on Windows too.  Two processes that have
+                             the same path open need enable_mmap_directory */
   uint64_t cache_size_bytes;
   uint64_t ram_cache_size_bytes; /* In-memory (RAM) tier size in bytes, copied
                                     verbatim to CacheConfig::ram_cache_size.
@@ -516,6 +517,12 @@ typedef struct {
  *   ends the child's use of the handle only: the parent's cache keeps
  *   running.  A child that wants background threads of its own creates a
  *   cache of its own with cyclone_cache_create().
+ * - Parent and child may both go on using the cache only when it was created
+ *   with enable_mmap_directory.  Without it each has its own copy of the
+ *   directory and of the write position from the fork on: they do not see
+ *   each other's entries and write over each other's documents.  Opening,
+ *   forking and leaving the cache to one of them (a parent that exits) is
+ *   fine either way.
  * - Not covered: other threads of the application that are inside a cache
  *   call at the instant of the fork, and children made with vfork() or a
  *   direct clone().  Read and write handles open at the fork stay the

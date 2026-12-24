@@ -886,6 +886,12 @@ this contract (the authoritative text is on `Cache::start()` /
   written when `hit_flush_threshold` (per key) or the total pending bound is
   reached instead of on a timer; the periodic directory sync is the parent's
   and covers the shared mapping; `optimization_engine()` returns `nullptr`.
+- **Parent and child may both use the cache only in multi-process mode**
+  (`set_multi_process(0, 1)` is enough; C API: `enable_mmap_directory`).
+  Without it each has its own copy of the directory and the write position
+  from the fork on, so they do not see each other's entries and overwrite
+  them. Opening, forking and leaving the cache to one of them, as a daemon
+  whose parent exits does, is fine in either mode.
 - **Teardown in the child is local.** `stop()` there joins nothing and takes
   no lock, and the destructor, a second `stop()`, or exiting without either
   are all safe. Afterwards that `Cache` is finished in the child
@@ -900,10 +906,12 @@ this contract (the authoritative text is on `Cache::start()` /
   covered if another thread forks at that instant. A plugin that needs a
   helper process should start it with `posix_spawn()`, which runs no fork
   handlers; a plain `fork()` in `transform()` also works and waits for the
-  background passes like any other fork.
+  background passes like any other fork. Reset the helper's signal mask
+  (`POSIX_SPAWN_SETSIGMASK`): library threads block the signals sent to the
+  process, and the helper inherits that.
 
-A single-process application is unaffected unless it forks; if it does (to
-spawn a helper, say), the only visible change is the short wait above.
+An application that uses the cache in one process only and forks for something
+else (a helper, say) notices nothing but the short wait above.
 Pinned by `tests/integration/test_fork_storm.cpp`.
 
 ## Security and robustness
