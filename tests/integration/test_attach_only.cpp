@@ -347,12 +347,6 @@ class DuringEachOpen {
   }
 };
 
-bool is_file(int fd, const struct stat& file) {
-  struct stat st{};
-  return ::fstat(fd, &st) == 0 && st.st_dev == file.st_dev &&
-         st.st_ino == file.st_ino;
-}
-
 }  // namespace
 
 TEST_CASE("An opener that only attaches pauses when the file was removed",
@@ -388,35 +382,29 @@ TEST_CASE("An opener that only attaches pauses when the file was removed",
     CHECK(has(*cache, "key"));
   }
   SECTION("and finds the file its owner made meanwhile") {
-    // The file comes back once the first attempt has failed and closed its
-    // descriptor.  Only when that takes longer than the pause can the start
-    // still miss it, so that is tried again.
+    // The first attempt fails, whenever the other file comes: it has the
+    // removed one open.  Only when the owner takes longer than the pause can
+    // the start still miss it, so that is tried again.
     bool found = false;
     for (int tries = 0; tries < 50 && !found; ++tries) {
       fs::copy_file(file, spare);
-      struct stat removed{};
-      REQUIRE(::stat(file.c_str(), &removed) == 0);
-      std::atomic<int> opened{-1};
+      std::atomic<bool> removed{false};
       std::atomic<bool> done{false};
       std::thread owner([&] {
-        while (!done && (opened < 0 || is_file(opened, removed))) {
+        while (!done && !removed) {
           std::this_thread::sleep_for(100us);
         }
+        std::this_thread::sleep_for(5ms);
         ::rename(spare.c_str(), file.c_str());
       });
       Clock::time_point removed_at;
       std::expected<void, CacheError> started;
       {
         const DuringEachOpen hook([&] {
-          if (opened >= 0) {
-            return;
-          }
-          removed_at = Clock::now();
-          ::unlink(file.c_str());
-          for (int fd = 0; fd < 1024 && opened < 0; ++fd) {
-            if (is_file(fd, removed)) {
-              opened = fd;
-            }
+          if (!removed) {
+            removed_at = Clock::now();
+            ::unlink(file.c_str());
+            removed = true;
           }
         });
         started = cache->start();
@@ -424,7 +412,7 @@ TEST_CASE("An opener that only attaches pauses when the file was removed",
       const auto took = Clock::now() - removed_at;
       done = true;
       owner.join();
-      REQUIRE(opened >= 0);
+      REQUIRE(removed);
       REQUIRE(took >= 20ms);
       found = started.has_value();
     }
