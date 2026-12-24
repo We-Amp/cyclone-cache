@@ -266,6 +266,19 @@ bool is_disk_full(int error) {
   return error == ENOSPC;
 }
 
+// An error of the data flush that leaves the bytes in doubt.  Some filesystems
+// have no flush at all and say so; there a flush can promise nothing, and
+// failing on it would only make the volume unusable.  Windows has no such
+// answer (_commit reports most failures as EBADF), so every error counts.
+constexpr bool is_flush_failure([[maybe_unused]] int error) {
+#ifdef _WIN32
+  return true;
+#else
+  return error != EINVAL && error != ENOSYS && error != ENOTSUP &&
+         error != EOPNOTSUPP;
+#endif
+}
+
 #ifndef _WIN32
 // The most one write call is given: Linux stops just below 2 GiB, and macOS
 // refuses a larger request instead of shortening it.
@@ -3930,9 +3943,8 @@ std::expected<void, CacheError> Volume::reset(bool had_content) {
 
   // The header below vouches for the zeroed directories, so after a power
   // loss it must not be there without them: an old directory behind it would
-  // be adopted.  A new file has no old directory.  A filesystem that cannot
-  // flush at all gives no such order, and still gets its volume.
-  if (had_content && fsync_fd() != 0 && (errno == EIO || is_disk_full(errno))) {
+  // be adopted.  A new file has no old directory.
+  if (had_content && !flush_data()) {
     return make_unexpected(CacheError::IoError);
   }
 
@@ -6741,7 +6753,7 @@ std::expected<void, CacheError> Volume::commit_write_impl(
     // point a newer live entry of this key at them.  The first publish
     // round's wrap fence (snap_at_commit) gives up then.
     lock.unlock();
-    const bool flushed = fsync_fd() == 0;
+    const bool flushed = flush_data();
     lock.lock();
 #endif
     if (!flushed) {
@@ -8349,7 +8361,7 @@ std::expected<void, CacheError> Volume::commit_alternate_write_once(
     // Another process can still wrap the stripe while this flush runs (the
     // write lock is released); the wrap fence before the publish below
     // covers it.
-    const bool flushed = fsync_fd() == 0;
+    const bool flushed = flush_data();
 #endif
     if (!flushed) {
       return make_unexpected(CacheError::IoError);  // as in commit_write_impl
@@ -10097,6 +10109,10 @@ int Volume::fsync_fd() const {
   return CYCLONE_FSYNC(_fd);
 }
 
+bool Volume::flush_data() const {
+  return fsync_fd() == 0 || !is_flush_failure(errno);
+}
+
 std::expected<void, CacheError> Volume::fsync_volume() const {
   if (_fd < 0) {
     return make_unexpected(CacheError::NotInitialized);
@@ -10195,7 +10211,9 @@ std::expected<void, CacheError> Volume::sync_directory() const {
   }
   if (failed) {
     // The data may not be on disk, so do not push the entries that point at
-    // it there either.  The next interval retries both.
+    // it there either.  The next interval tries again, but a success then does
+    // not prove that this data arrived: the system can have dropped the pages
+    // it failed to write.  The checksum turns such a document into a miss.
     note_directory_sync_failure();
     return make_unexpected(CacheError::IoError);
   }

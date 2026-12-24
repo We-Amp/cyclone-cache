@@ -28,7 +28,7 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   copy-on-write filesystem such as Btrfs or ZFS.
 - **With `sync_on_write`, a write whose flush failed was reported as
   stored.** It now fails with `IoError`, and the key keeps its previous
-  content.
+  content. A filesystem that has no flush at all still stores writes.
 - **A failed periodic directory sync went unnoticed.** It is now counted in
   `CacheStats::directory_sync_failures` and reported on stderr.
 - **Intact entries at the very end of the cache file could not be read or

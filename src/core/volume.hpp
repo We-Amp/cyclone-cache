@@ -1924,6 +1924,9 @@ class Volume : public std::enable_shared_from_this<Volume> {
   // the platform fsync.  Centralizes fsync accounting so the per-write
   // fsync convoy is observable.
   int fsync_fd() const;
+  // fsync_fd() for a caller that goes on only when the bytes are safe: false
+  // on a failure, true also where the filesystem has no flush.
+  bool flush_data() const;
 
   // Flush the persistent (mmap'd) directory pages to disk.  Called
   // periodically (every CacheConfig::directory_sync_interval) to bound the

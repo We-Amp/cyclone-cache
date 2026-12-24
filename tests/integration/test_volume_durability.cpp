@@ -6,6 +6,7 @@
 // do not go through fsync_fd(), where the test hooks are.
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #ifndef _WIN32
 
@@ -120,6 +121,25 @@ TEST_CASE("sync_on_write: a write whose flush fails is not published",
   }
 }
 
+TEST_CASE("sync_on_write: a filesystem without a flush still stores writes",
+          "[volume][durability]") {
+  const SeamReset reset;
+  const int error = GENERATE(EINVAL, ENOTSUP, EOPNOTSUPP, ENOSYS);
+  CAPTURE(error);
+  TempCacheDir dir("noflush");
+  auto volume = make_volume(dir.path(), /*sync=*/true);
+  REQUIRE(volume->open().has_value());
+  Volume::s_fsync_errno_for_test.store(error);
+
+  CHECK(finish(volume->write_sync(CacheKey("doc"), 3), "new") ==
+        CacheError::Success);
+  CHECK(text_of(*volume, CacheKey("doc")) == "new");
+  CHECK(finish(volume->write_alternate_sync(CacheKey("page"), AlternateId::Gzip,
+                                            3),
+               "new") == CacheError::Success);
+  CHECK(text_of(*volume, CacheKey("page")) == "new");
+}
+
 TEST_CASE("A periodic sync that fails is counted", "[volume][durability]") {
   const SeamReset reset;
   TempCacheDir dir("syncfail");
@@ -203,7 +223,8 @@ TEST_CASE("A volume is initialized again only over directories on disk",
     CHECK(text_of(*volume, CacheKey("old")) == "(none)");
   }
   SECTION("a flush that fails fails the open, and the next one starts over") {
-    Volume::s_fsync_errno_for_test.store(EIO);
+    // EBADF: what a failed flush can look like on Windows.
+    Volume::s_fsync_errno_for_test.store(GENERATE(EIO, ENOSPC, EBADF));
     auto opened = volume->open();
     REQUIRE_FALSE(opened.has_value());
     CHECK(opened.error() == CacheError::IoError);
