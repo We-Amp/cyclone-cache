@@ -945,6 +945,20 @@ struct MappedDocument {
   DocumentReader reader;
 };
 
+// Every document starts on an 8-byte boundary, so every write cursor is one.
+constexpr bool is_aligned_cursor(uint64_t position) {
+  return position % 8 == 0;
+}
+
+// How much to map of a document whose length is not known yet: `length`, but
+// not past the end of its stripe, which can be the end of the file.  No
+// document reaches further.
+uint64_t map_length_within(const Stripe& stripe, uint64_t abs_offset,
+                           uint64_t length) {
+  const uint64_t end = stripe.offset + stripe.size;
+  return abs_offset < end ? std::min(length, end - abs_offset) : length;
+}
+
 static std::optional<MappedDocument> map_document(MappedFile& mf,
                                                   uint64_t abs_offset,
                                                   size_t initial_size,
@@ -4044,7 +4058,8 @@ std::expected<void, CacheError> Volume::init_stripes(bool exclusive) {
       // unaligned offsets and SIGBUS the atomic_ref header RMW on ARM64 -- fail
       // closed to data_offset instead.
       if (saved_write_pos > 0 && saved_write_pos >= stripe->data_offset &&
-          saved_write_pos <= offset + stripe_size && saved_write_pos % 8 == 0) {
+          saved_write_pos <= offset + stripe_size &&
+          is_aligned_cursor(saved_write_pos)) {
         stripe->write_pos = saved_write_pos;
       } else {
         stripe->write_pos = stripe->data_offset;
@@ -4531,7 +4546,8 @@ std::expected<ReadHandle, CacheError> Volume::read_sync(const CacheKey& key) {
 
           uint64_t doc_offset = stripe->offset + dir_entry.offset();
 
-          size_t map_size = dir_entry.approx_size();
+          size_t map_size =
+              map_length_within(*stripe, doc_offset, dir_entry.approx_size());
           auto mapped = _mapped_file->map_region(doc_offset, map_size,
                                                  MappedFile::MapMode::ReadOnly);
           if (!mapped) {
@@ -4847,7 +4863,8 @@ std::expected<void, CacheError> Volume::remove_sync(const CacheKey& key) {
 
     uint64_t doc_offset = stripe->offset + candidate.dir_offset;
 
-    size_t map_size = candidate.approx_size;
+    size_t map_size =
+        map_length_within(*stripe, doc_offset, candidate.approx_size);
     auto mapped = _mapped_file->map_region(doc_offset, map_size,
                                            MappedFile::MapMode::ReadOnly);
     if (!mapped) {
@@ -5774,9 +5791,16 @@ std::expected<Volume::WriteSlot, CacheError> Volume::allocate_write_slot(
     // The bounds mirror the recovery guard in init_stripes(): a fresh volume
     // has shared_write_pos == 0, which is below data_offset and correctly
     // rejected, leaving the process-local cursor untouched.
+    //
+    // A misaligned value is damage, and documents placed from it would be
+    // unreadable until the next wrap.  Round it UP: everything reserved so
+    // far lies below it, which is not sure of the process-local cursor.
+    const uint64_t stripe_end = stripe->offset + stripe->size;
     uint64_t shared_pos = stripe->mmap_directory->get_shared_write_pos();
-    if (shared_pos >= stripe->data_offset &&
-        shared_pos <= stripe->offset + stripe->size) {
+    if (shared_pos >= stripe->data_offset && shared_pos <= stripe_end) {
+      if (!is_aligned_cursor(shared_pos)) {
+        shared_pos = std::min((shared_pos + 7u) & ~uint64_t{7}, stripe_end);
+      }
       stripe->write_pos = shared_pos;
     }
   }
@@ -8378,7 +8402,8 @@ Volume::list_alternates_sync(const CacheKey& key) {
 
           uint64_t doc_offset = stripe->offset + dir_entry.offset();
 
-          size_t alt_map_size = dir_entry.approx_size();
+          size_t alt_map_size =
+              map_length_within(*stripe, doc_offset, dir_entry.approx_size());
           auto mapped = _mapped_file->map_region(doc_offset, alt_map_size,
                                                  MappedFile::MapMode::ReadOnly);
           if (!mapped) {
@@ -8436,8 +8461,10 @@ Volume::list_alternates_sync(const CacheKey& key) {
                  chain_depth < Document::kMaxChainTraversalDepth) {
             constexpr size_t kInitialMapSize =
                 Document::kHeaderSize + static_cast<size_t>(64 * 1024);
-            auto doc = map_document(*_mapped_file, current_offset,
-                                    kInitialMapSize, stripe->size, true);
+            auto doc = map_document(
+                *_mapped_file, current_offset,
+                map_length_within(*stripe, current_offset, kInitialMapSize),
+                stripe->size, true);
             if (!doc) {
               chain_incomplete = true;
               break;
@@ -8619,9 +8646,10 @@ std::expected<ReadHandle, CacheError> Volume::read_alternate_sync(
 
           uint64_t doc_offset = stripe->offset + dir_entry.offset();
 
-          auto mapped =
-              _mapped_file->map_region(doc_offset, dir_entry.approx_size(),
-                                       MappedFile::MapMode::ReadOnly);
+          const uint64_t head_map_size =
+              map_length_within(*stripe, doc_offset, dir_entry.approx_size());
+          auto mapped = _mapped_file->map_region(doc_offset, head_map_size,
+                                                 MappedFile::MapMode::ReadOnly);
           if (!mapped) {
             return true;
           }
@@ -8635,7 +8663,7 @@ std::expected<ReadHandle, CacheError> Volume::read_alternate_sync(
           // If the directory's approx_size underestimates the actual document
           // length, remap with the correct size.  This can happen because
           // DirEntry encodes sizes in a compact format that caps at ~256KB.
-          if (reader.document().len > dir_entry.approx_size()) {
+          if (reader.document().len > head_map_size) {
             if (reader.document().len > stripe->size) {
               _mapped_file->unmap_region(*mapped);
               return true;  // Skip corrupted entry
@@ -8686,8 +8714,10 @@ std::expected<ReadHandle, CacheError> Volume::read_alternate_sync(
                  chain_depth < Document::kMaxChainTraversalDepth) {
             constexpr size_t kInitialMapSize =
                 Document::kHeaderSize + static_cast<size_t>(64 * 1024);
-            auto doc = map_document(*_mapped_file, current_offset,
-                                    kInitialMapSize, stripe->size, true);
+            auto doc = map_document(
+                *_mapped_file, current_offset,
+                map_length_within(*stripe, current_offset, kInitialMapSize),
+                stripe->size, true);
             if (!doc) {
               chain_incomplete = true;
               break;
@@ -8823,7 +8853,8 @@ std::expected<ReadHandle, CacheError> Volume::read_alternate_sync(
             _mapped_file->unmap_region(*mapped);
             return false;
           }
-          uint64_t map_size = content_len + kMapOverhead;
+          uint64_t map_size = map_length_within(*stripe, selected_offset,
+                                                content_len + kMapOverhead);
 
           auto selected_mapped = _mapped_file->map_region(
               selected_offset, map_size, MappedFile::MapMode::ReadOnly);
@@ -9665,7 +9696,9 @@ std::expected<void, CacheError> Volume::update_hit_count_sync(
         uint64_t doc_offset = stripe->offset + dir_entry.offset();
 
         auto mapped = _mapped_file->map_region(
-            doc_offset, dir_entry.approx_size(), MappedFile::MapMode::ReadOnly);
+            doc_offset,
+            map_length_within(*stripe, doc_offset, dir_entry.approx_size()),
+            MappedFile::MapMode::ReadOnly);
         if (!mapped) {
           return true;  // Continue to next candidate
         }
