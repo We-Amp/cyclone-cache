@@ -334,9 +334,10 @@ few directory entries for the object count; see `VolumeStats` in
 (`directory_syncs` counts its completed cycles, `directory_sync_failures` the
 ones in which a flush failed), HitTracker flushes
 (`hit_flush_fsyncs`, only with `CacheConfig::fsync_after_hit_flush`), and
-syncs at initialisation and removal. With the
-default `sync_on_write = false` it should grow at about the sync interval,
-not with the write rate; a rate that follows writes is an fsync convoy.
+syncs at initialisation and removal. On a filesystem that cannot flush,
+`directory_sync_failures` grows with every interval and the directory flush is
+skipped. With the default `sync_on_write = false`, `fsyncs` should grow at
+about the sync interval, not with the write rate; a rate that follows writes is an fsync convoy.
 
 `borrows_outstanding` is a gauge of open disk-hit read handles (in
 multi-process mode it includes every process's borrows, saturating at 255

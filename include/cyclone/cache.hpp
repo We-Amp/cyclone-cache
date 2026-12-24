@@ -90,7 +90,9 @@ struct CacheStats {
   // see CacheConfig::directory_sync_interval)
   uint64_t directory_syncs = 0;
   // Periodic directory syncs that failed (a flush reported an error).  While
-  // it grows, a crash can lose more than one interval of entries.
+  // it grows, a crash can lose more than one interval of entries.  On a
+  // filesystem that cannot flush, it grows with every interval and the
+  // directory flush is skipped.
   uint64_t directory_sync_failures = 0;
 
   // Total raw fd fsyncs across all volumes (per-write + periodic +
