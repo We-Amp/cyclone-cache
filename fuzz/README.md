@@ -98,6 +98,6 @@ target (all six). Each entry:
 The per-pull-request workflow (`ci.yml`) does not build or run the fuzzers.
 
 The randomized concurrency stress tests in
-`tests/integration/test_stress_nightly.cpp` are hidden by tag and are not run
-by any workflow in this repository; run them by hand with
-`./cyclone-tests "[stress]"`.
+`tests/integration/test_stress_nightly.cpp` are hidden by tag, so a normal test
+run skips them. The ASan + UBSan and TSan jobs of the same nightly workflow run
+them for a bounded time; run them by hand with `./cyclone-tests "[stress]"`.

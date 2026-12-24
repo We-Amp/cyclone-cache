@@ -4,13 +4,18 @@
 name: Nightly sanitizers
 
 # Scheduled deep-checking lanes, kept out of the per-PR CI for cost:
-#   - ASan + UBSan: library + tests, test binary run under both sanitizers.
+#   - ASan + UBSan: library + tests, test binary run under both sanitizers;
+#     a report of either one fails the job.
 #   - TSan: library + tests, test binary run under ThreadSanitizer with the
 #     suppressions file carried in tools/.
+#   - Both sanitizer jobs then run the randomized concurrency stress cases,
+#     which the normal run leaves out, for a bounded time.
+#   - Flush-mode eviction: the suite with wrap retention off by default (every
+#     other run has it on).
 #   - Fuzz: libFuzzer harnesses (fuzz/), each run for a bounded time on top of
-#     the checked-in seed corpus; crashers are uploaded as artifacts.
-# Tests run as a single process (the binary directly): the Catch2 cases share
-# a fixed on-disk temp path, so parallel test processes race.
+#     the checked-in seed corpus and what earlier nights found; crashers are
+#     uploaded as artifacts.
+# The sanitizer jobs run the tests as a single process (the binary directly).
 
 on:
   schedule:
@@ -64,6 +69,16 @@ jobs:
           UBSAN_OPTIONS=print_stacktrace=1 \
           LSAN_OPTIONS="suppressions=${GITHUB_WORKSPACE}/tools/lsan_suppressions.txt" \
             ./cyclone-tests
+      - name: Stress (2 x 150 s)
+        # The budget is per case and there are two; each prints its seed.
+        env:
+          CYCLONE_STRESS_SECONDS: "150"
+        run: |
+          cd build-asan
+          ASAN_SYMBOLIZER_PATH="/usr/bin/llvm-symbolizer-${CLANG_VERSION}" \
+          UBSAN_OPTIONS=print_stacktrace=1 \
+          LSAN_OPTIONS="suppressions=${GITHUB_WORKSPACE}/tools/lsan_suppressions.txt" \
+            ./cyclone-tests "[stress]"
 
   tsan:
     name: TSan (clang-20)
@@ -97,6 +112,34 @@ jobs:
           # Symbolized frames are required: suppressions match function names.
           TSAN_OPTIONS="suppressions=${GITHUB_WORKSPACE}/tools/tsan_suppressions.txt:external_symbolizer_path=/usr/bin/llvm-symbolizer-${CLANG_VERSION}" \
             ./cyclone-tests
+      - name: Stress (2 x 150 s)
+        env:
+          CYCLONE_STRESS_SECONDS: "150"
+        run: |
+          cd build-tsan
+          TSAN_OPTIONS="suppressions=${GITHUB_WORKSPACE}/tools/tsan_suppressions.txt:external_symbolizer_path=/usr/bin/llvm-symbolizer-${CLANG_VERSION}" \
+            ./cyclone-tests "[stress]"
+
+  flush-mode:
+    name: Tests with flush-mode eviction
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Configure
+        run: >-
+          cmake -B build -DCMAKE_BUILD_TYPE=Release
+          -DCYCLONE_USE_BUNDLED_SHA256=ON
+          -DCYCLONE_BUILD_BENCHMARKS=OFF -DCYCLONE_BUILD_EXAMPLES=OFF
+      - name: Build
+        # Bounded: a bare -j starts every compile at once and can run the
+        # runner out of memory.
+        run: cmake --build build --target cyclone-tests cyclone-test-peer -j 4
+      - name: Test
+        # Read by the test-seam library, in the tests and in their peers.
+        env:
+          CYCLONE_TEST_WRAP_RETENTION: "0"
+        run: ctest --test-dir build --output-on-failure --timeout 300 -j "$(nproc)"
 
   fuzz:
     name: Fuzz ${{ matrix.target }}

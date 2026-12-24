@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2024-2026 We-Amp B.V.
 //
-// Nightly randomized-schedule concurrency stress lane.
+// Randomized-schedule concurrency stress.
 //
 // The practical successor to ad-hoc randomized-scheduler tooling: instead of
 // pinning a fixed thread count and iteration budget, these tests randomize the
@@ -13,7 +13,8 @@
 //   "[stress]"
 //
 // Both cases are HIDDEN by default (leading-dot tag) so the normal test run is
-// untouched; CI's nightly lane selects them explicitly with a time budget.
+// untouched; the ASan + UBSan and TSan jobs of nightly-sanitizers.yml select
+// them with "[stress]" and a time budget.
 //
 // Env knobs:
 //   CYCLONE_STRESS_SECONDS  wall-clock budget per case (default 2s when unset,
