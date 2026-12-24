@@ -1564,6 +1564,64 @@ TEST_CASE("A volume can be created where every lock call fails unclearly",
   }
 }
 
+TEST_CASE("Another empty file with the same inode number is refused",
+          "[reclaim][lock]") {
+  const SeamReset reset;
+  TempCacheDir dir("reusedinode");
+  const std::string file = live_name(dir.path());
+  const auto changed = [&] {
+    struct stat st{};
+    REQUIRE(::stat(file.c_str(), &st) == 0);
+#ifdef __APPLE__
+    const struct timespec& time = st.st_ctimespec;
+#else
+    const struct timespec& time = st.st_ctim;
+#endif
+    return std::pair<int64_t, int64_t>(time.tv_sec, time.tv_nsec);
+  };
+  // Attempts between the new file and the last one.
+  const int attempts = GENERATE(0, 1);
+  CAPTURE(attempts);
+
+  Volume::s_all_locks_errno_for_test.store(ENOLCK);
+  VolumeConfig config;
+  config.path = file;
+  config.size = kLiveSize;
+  Volume volume(config);
+  REQUIRE_FALSE(volume.open().has_value());
+  REQUIRE(volume.last_open_retry() == Volume::OpenRetry::kAmbiguousLock);
+  const FileIdentity identity = identity_of(file);
+  const auto created = changed();
+
+  bool reused = false;
+  for (int i = 0; i < 50 && !reused; ++i) {
+    fs::remove(utf8_to_path(file));
+    // Longer than a tick of the clock that file times come from.
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    {
+      std::ofstream(utf8_to_path(file)) << "";
+    }
+    reused = identity_of(file) == identity && changed() != created;
+  }
+  if (!reused) {
+    SKIP("no new file got the same inode number and another change time");
+  }
+  const auto recreated = changed();
+
+  for (int i = 0; i < attempts; ++i) {
+    REQUIRE_FALSE(volume.open().has_value());
+    REQUIRE(volume.last_open_retry() == Volume::OpenRetry::kAmbiguousLock);
+  }
+  volume.set_unlocked_open_on_ambiguous_lock(true);
+  const auto opened = volume.open();
+  REQUIRE_FALSE(opened.has_value());
+  CHECK(opened.error() == CacheError::ResetRefusedLivePeer);
+  CHECK(fs::file_size(utf8_to_path(file)) == 0);
+  CHECK(identity_of(file) == identity);
+  const bool untouched = changed() == recreated;
+  CHECK(untouched);
+}
+
 // --- Several processes -----------------------------------------------------
 
 namespace {
