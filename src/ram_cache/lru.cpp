@@ -159,8 +159,10 @@ bool RamCacheLRU::put_if(const CacheKey& key, AlternateId id,
 
   auto existing = _entries.find(rk);
   if (existing != _entries.end()) {
+    // The allocation comes first: when it fails the entry stays as it was.
+    std::vector<std::byte> body(data.begin(), data.end());
     _bytes_used -= existing->second->data.size();
-    existing->second->data.assign(data.begin(), data.end());
+    existing->second->data = std::move(body);
     existing->second->stamp = stamp;
     _bytes_used += data.size();
 
