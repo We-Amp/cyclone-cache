@@ -559,9 +559,10 @@ based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Removed
 
-- **`cyclone::Cache` can no longer be moved.** Destroying an object that had
-  been moved from crashed. Move the `std::unique_ptr` that `Cache::create()`
-  returns instead.
+- **`cyclone::Cache` can no longer be moved. Code that used its move
+  constructor or move assignment no longer compiles.** Move the
+  `std::unique_ptr<Cache>` that `Cache::create()` returns instead. A moved-from
+  `Cache` crashed when it was destroyed. The C API is not affected.
 - The unused internal I/O executor (`src/io/executor.cpp`,
   `src/core/thread_util.hpp`); nothing public changes.
 
