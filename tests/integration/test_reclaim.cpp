@@ -10,6 +10,7 @@
 // SKIP otherwise; the rule they exercise also has a table test that does not.
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/generators/catch_generators.hpp>
@@ -37,7 +38,17 @@
 #include "io/win_path.hpp"
 #include "support/temp_cache.hpp"
 
-#ifndef _WIN32
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+// After windows.h.
+#include <aclapi.h>
+#else
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -94,6 +105,28 @@ void write_text_file(const std::string& path, const std::string& text) {
   out << text;
   out.close();
   REQUIRE(out.good());
+}
+
+// Makes this process's user the owner.  A file that an elevated process
+// creates can belong to Administrators instead, and reclaim keeps such a file
+// when it has no valid header.
+void own_by_current_user([[maybe_unused]] const std::string& path) {
+#ifdef _WIN32
+  HANDLE token = nullptr;
+  REQUIRE(OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) != 0);
+  alignas(TOKEN_USER) std::array<std::byte, 256> user{};
+  DWORD len = 0;
+  const BOOL known = GetTokenInformation(token, TokenUser, user.data(),
+                                         static_cast<DWORD>(user.size()), &len);
+  CloseHandle(token);
+  REQUIRE(known != 0);
+  std::wstring name = utf8_to_path(path).wstring();
+  const DWORD error = SetNamedSecurityInfoW(
+      name.data(), SE_FILE_OBJECT, OWNER_SECURITY_INFORMATION,
+      reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid, nullptr, nullptr,
+      nullptr);
+  REQUIRE(error == ERROR_SUCCESS);
+#endif
 }
 
 void backdate(const std::string& path, std::chrono::seconds age) {
@@ -171,6 +204,7 @@ TEST_CASE("start() with kSuperseded removes other formats and legacy files",
   write_volume_file(newer);
   write_volume_file(base);
   write_text_file(base + ".small", "");  // an empty legacy file counts
+  own_by_current_user(base + ".small");
   write_volume_file(orphan);
   backdate(orphan, 48h);
 

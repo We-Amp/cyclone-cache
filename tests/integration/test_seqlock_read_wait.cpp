@@ -21,8 +21,10 @@
 // and observes, through SeqlockReadWait's timed-phase counter, that the
 // reader got past the point where the old fixed retry count gave up.
 
+#include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <catch2/catch_test_macros.hpp>
 #include <chrono>
 #include <cstddef>
@@ -643,6 +645,21 @@ TEST_CASE(
 
 namespace {
 
+// The CPUs to oversubscribe.  On Windows, those the process may run on:
+// hardware_concurrency() counts all of the machine's there.
+unsigned cpus_to_load() {
+#ifdef _WIN32
+  DWORD_PTR process = 0;
+  DWORD_PTR system = 0;
+  // Both are 0 for a process that runs in more than one processor group.
+  if (GetProcessAffinityMask(GetCurrentProcess(), &process, &system) != 0 &&
+      process != 0) {
+    return static_cast<unsigned>(std::popcount(uint64_t{process}));
+  }
+#endif
+  return std::thread::hardware_concurrency();
+}
+
 // Spins until released, one per slot: the CPU oversubscription under which
 // a sched_yield costs a scheduling quantum instead of returning at once.
 class CpuHogs {
@@ -683,13 +700,27 @@ void directory_fast_phase_bounded_under_oversubscription() {
   const CacheKey key("oversubscribed-fast-phase");
   REQUIRE(d.dir.insert(key, 4096, 512));
 
-  const unsigned cores = std::thread::hardware_concurrency();
+  const unsigned cores = cpus_to_load();
   const size_t hogs = cores == 0 ? 8 : 2 * cores;
   // The case runs on its own ([serial], registered with RUN_SERIAL), so no
   // sibling test process adds load, and the bound is not load-scaled:
   // measuring the host load right before the hogs changes the scenario and
   // hides the unbounded fast phase.
   CpuHogs busy(hogs);
+
+#ifdef _WIN32
+  // Except on Windows, where a yield under other load can take many times the
+  // usual quantum.  This is measured with the hogs running, and the unbounded
+  // fast phase yields kFastAttempts times: a quarter of that tells the two
+  // apart.
+  constexpr int kSampledYields = 20;
+  const auto sample_start = std::chrono::steady_clock::now();
+  for (int i = 0; i < kSampledYields; ++i) {
+    std::this_thread::yield();
+  }
+  const std::chrono::nanoseconds yield_cost =
+      (std::chrono::steady_clock::now() - sample_start) / kSampledYields;
+#endif
 
   d.begin(key);  // The bucket stays odd for the whole probe
   const auto t0 = std::chrono::steady_clock::now();
@@ -709,7 +740,9 @@ void directory_fast_phase_bounded_under_oversubscription() {
   // schedules and sleeps on a timer tick of about 15.6 ms, so its quantum
   // of slack per phase is several times larger.
 #ifdef _WIN32
-  constexpr auto kBound = std::chrono::milliseconds(200);
+  const std::chrono::nanoseconds kBound = std::max<std::chrono::nanoseconds>(
+      std::chrono::milliseconds(200),
+      yield_cost * static_cast<int64_t>(SeqlockReadWait::kFastAttempts) / 4);
 #else
   constexpr auto kBound = std::chrono::milliseconds(60);
 #endif
